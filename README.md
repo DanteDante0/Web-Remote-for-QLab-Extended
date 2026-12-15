@@ -35,8 +35,16 @@ python3 WebRemoteForQLab.py --passcode 1234
 ```
 
 To use it from another device (tablet, phone or computer), start it on your Mac
-with `--host 0.0.0.0` and open `http://<IP of the Mac>:8080` on that device. The
-page has no login, so anyone on the same network can then fire cues.
+with `--host 0.0.0.0` and open `http://<IP of the Mac>:8080` on that device. Anyone
+on the same network can then fire cues, unless you set a passcode for the page:
+
+```
+python3 WebRemoteForQLab.py --host 0.0.0.0 --web-passcode <passcode>
+```
+
+Each browser then has to log in once, and again after the script is restarted.
+This passcode is separate from the one in QLab. The connection is not encrypted,
+so still use a network you trust.
 
 Other options: `--port` (web page port, default 8080), `--qlab-host` and
 `--qlab-port` (default 127.0.0.1 and 53000). Run with `--help` for details.

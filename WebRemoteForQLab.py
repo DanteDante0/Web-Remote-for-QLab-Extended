@@ -16,6 +16,7 @@ Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
 
 If the QLab workspace has an OSC passcode, pass it with --passcode 1234
 (each connection logs in with /connect <passcode>).
+--web-passcode <passcode> is separate: the web page then asks for it before it shows or does anything.
 
 QLab has no OSC query for waveforms, so the waveform is read from the cue's media
 file (path from /cue_id/<id>/fileTarget). Files are decoded in memory with macOS's
@@ -40,11 +41,13 @@ import argparse
 import ctypes
 import ctypes.util
 import errno
+import hmac
 import json
 import os
 import queue
 import struct
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -61,6 +64,9 @@ WORKSPACE_IDLE = 10.0      # stop polling a workspace no page has asked for in t
 STALE_AFTER = 3.0          # seconds without a finished sweep until QLab counts as not responding
 COMMAND_EXPIRES = 1.0      # seconds after the button press; a later GO is dropped, never sent late
 REPLY_TIMEOUT = 1.0        # seconds to wait for one reply
+
+LOGIN_TRIES = 5            # wrong web passcodes from one address until it has to wait
+LOGIN_WAIT = 30.0          # seconds it then has to wait
 
 ENV_RATE = 200             # waveform envelope values per second of audio
 DECODE_RATE = 8000         # sample rate the file is decoded at (mono)
@@ -1043,6 +1049,16 @@ PAGE = r"""<!DOCTYPE html>
   .wave.seek-on #wave-canvas { cursor:crosshair; }
   #seek-badge { display:none; color:var(--seek); font-weight:600; }
   .wave.seek-on #seek-badge { display:inline; }
+  /* login, only with --web-passcode: covers the whole page. Near the top, so the iPad's keyboard does not hide it */
+  #login { position:fixed; inset:0; z-index:50; display:flex; justify-content:center; align-items:flex-start;
+           padding:16vh 20px 20px; background:var(--bg); }
+  #login form { width:100%; max-width:340px; display:flex; flex-direction:column; gap:14px; }
+  #login label { font-size:20px; font-weight:600; text-align:center; }
+  #login input { height:48px; padding:0 14px; border-radius:8px; border:1px solid var(--edge); background:var(--panel);
+                 color:var(--text); font:inherit; font-size:18px; user-select:text; -webkit-user-select:text; }
+  #login button { height:48px; border-radius:8px; border:2px solid var(--green); background:var(--go); color:#fff;
+                  font:inherit; font-size:18px; font-weight:600; cursor:pointer; }
+  #login-msg { min-height:22px; font-size:15px; line-height:22px; text-align:center; color:var(--red); }
   #wave-msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
               padding:0 16px; text-align:center; overflow-wrap:anywhere;
               color:var(--header); font-size:18px; pointer-events:none; }
@@ -1086,6 +1102,12 @@ PAGE = r"""<!DOCTYPE html>
     <div class="tbtn" id="t-bigger">A+</div>
   </div>
 </div>
+<div id="login" class="hidden"><form id="login-form">
+  <label for="login-code">Web Remote for QLab</label>
+  <input id="login-code" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Passcode">
+  <button type="submit">Log in</button>
+  <div id="login-msg" role="alert"></div>
+</form></div>
 <script>
 const SVG = {
   run:   '<svg class="icon" viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="M6 4l14 8-14 8z"/></svg>',
@@ -1161,6 +1183,7 @@ async function post(path, label) {
   const at = serverNow === null ? null : serverNow + (performance.now() - serverNowAt) / 1000;
   // PANIC is always tried, everything else only with a working connection
   if (at === null || (lost !== null && label !== "PANIC")) { toast(label + " not sent: no connection"); return false; }
+  if (loginShown()) return false;
   if (readOnly) { toast(label + " not sent: view only"); return false; }
   if (label === "GO" && waiting.has(label)) return false;      // the first GO is still on its way
   waiting.add(label);
@@ -1180,6 +1203,28 @@ function tickClock() {
   document.getElementById("clock").textContent = [d.getHours(), d.getMinutes(), d.getSeconds()].map(two).join(":");
 }
 setInterval(tickClock, 250); tickClock();
+
+// ---------------------------------------------------------------- login (only with --web-passcode)
+// Shown when the server answers 401, also in the middle of a show if the server was restarted.
+function loginShown() { return !document.getElementById("login").classList.contains("hidden"); }
+function showLogin(on) {
+  if (on === loginShown()) return;
+  const code = document.getElementById("login-code");
+  document.getElementById("login").classList.toggle("hidden", !on);
+  document.getElementById("login-msg").textContent = code.value = "";
+  if (on) code.focus(); else code.blur();
+}
+document.getElementById("login-form").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const code = document.getElementById("login-code"), msg = document.getElementById("login-msg");
+  msg.textContent = "";
+  try {
+    const res = await fetch("/login", {method: "POST", body: code.value});
+    if (res.ok) return;                  // the next poll gets an answer and closes the login
+    msg.textContent = await res.text();
+    code.select();
+  } catch (e) { msg.textContent = "No connection to the Mac"; }
+});
 
 // ---------------------------------------------------------------- connection lost
 let lost = null;                      // null = connected, else when the connection was lost
@@ -1655,14 +1700,18 @@ async function poll() {
   const asked = ws;
   const abort = new AbortController();               // without Wi-Fi a request can hang for a minute
   const timer = setTimeout(() => abort.abort(), 2500);
-  let st = null;
+  let st = null, locked = false;
   try {
     const res = await fetch(api("/state"), {cache: "no-store", signal: abort.signal});
-    st = await res.json();
-    serverNow = st.now; serverNowAt = performance.now();
+    locked = res.status === 401;
+    if (!locked) {
+      st = await res.json();
+      serverNow = st.now; serverNowAt = performance.now();
+    }
   } catch (e) {}
   clearTimeout(timer);
-  setTimeout(poll, 200);
+  setTimeout(poll, locked ? 500 : 200);
+  if (locked) showLogin(true); else if (st) showLogin(false);
   if (!st) {
     setLost("No connection to the Mac");
     panicking = false; showPanic();
@@ -1749,6 +1798,7 @@ function moveSelection(step) {
 }
 document.addEventListener("keydown", ev => {
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;      // leave browser shortcuts alone
+  if (loginShown()) return;            // typing the passcode: a space is not a GO
   const open = menus.find(m => m.isOpen());
   if (open) {                          // keys only close the menu: Esc must not be a PANIC here
     ev.preventDefault(); open.show(false);
@@ -1806,13 +1856,46 @@ def seek(qlab, cid, t):
         qlab.send(f"/cue_id/{cid}/resume")
 
 
-def make_handler(hub, waveforms):
+class WebLogin:
+    """Optional passcode for the web page (--web-passcode). A browser that sent the right one gets
+    a cookie with a random token, which is valid until the server stops."""
+
+    def __init__(self, passcode, port):
+        self.passcode = None if passcode is None else os.fsencode(passcode)
+        self.cookie = f"qlab_remote_{port}={secrets.token_urlsafe(32)}"     # cookies are shared by all ports
+        self.lock = threading.Lock()
+        self.wrong = {}      # address -> (wrong tries, time of the last one)
+
+    def allowed(self, cookies):
+        if self.passcode is None:
+            return True
+        return any(hmac.compare_digest(c.strip().encode("utf-8", "replace"), self.cookie.encode())
+                   for c in (cookies or "").split(";"))
+
+    def attempt(self, address, passcode):
+        """None if the passcode is right, else (HTTP status, message)."""
+        with self.lock:
+            now = time.monotonic()
+            self.wrong = {a: w for a, w in self.wrong.items() if now - w[1] < LOGIN_WAIT}
+            tries, last = self.wrong.get(address, (0, now))
+            if tries >= LOGIN_TRIES:
+                return 429, f"Too many tries. Wait {int(LOGIN_WAIT - (now - last)) + 1} s."
+            if self.passcode is None or hmac.compare_digest(passcode, self.passcode):
+                self.wrong.pop(address, None)
+                return None
+            self.wrong[address] = (tries + 1, now)
+            return 403, "Wrong passcode"
+
+
+def make_handler(hub, waveforms, login):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):   # keep the console quiet
             pass
 
-        def _send(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+        def _send(self, code, body=b"", ctype="text/plain; charset=utf-8", cookie=None):
             self.send_response(code)
+            if cookie:
+                self.send_header("Set-Cookie", cookie + "; Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict")
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -1825,10 +1908,26 @@ def make_handler(hub, waveforms):
             query = {k: v[-1] for k, v in parse_qs(url.query).items()}
             return url.path, url.path.rsplit("/", 1)[-1], query
 
+        def _login(self):
+            try:
+                size = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                size = -1
+            if not 0 <= size <= 1000:
+                self._send(400, b"bad passcode")
+                return
+            problem = login.attempt(self.client_address[0], self.rfile.read(size))
+            if problem:
+                self._send(problem[0], problem[1].encode("utf-8"))
+            else:
+                self._send(204, cookie=login.cookie)
+
         def do_GET(self):
             path, name, query = self._parse()
-            if path in ("/", "/index.html"):
+            if path in ("/", "/index.html"):            # the page itself holds nothing from QLab
                 self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif not login.allowed(self.headers.get("Cookie")):
+                self._send(401, b"log in first")
             elif path == "/state":
                 state = dict(hub.state(query.get("ws")), now=time.monotonic())
                 self._send(200, json.dumps(state).encode("utf-8"), "application/json")
@@ -1845,6 +1944,12 @@ def make_handler(hub, waveforms):
 
         def do_POST(self):
             path, name, query = self._parse()
+            if path == "/login":
+                self._login()
+                return
+            if not login.allowed(self.headers.get("Cookie")):
+                self._send(401, b"log in first")
+                return
             action = path[:-len(name)] if name else path
             if action not in ("/seek/", "/select/", "/cmd/", "/list/") or (action == "/cmd/" and name not in COMMANDS):
                 self._send(404, b"not found")
@@ -1927,6 +2032,12 @@ def port_number(text):
     return int(text)
 
 
+def web_passcode(text):
+    if not text.strip():                     # e.g. an unset shell variable: do not start unprotected
+        raise argparse.ArgumentTypeError("the passcode is empty")
+    return text
+
+
 def qlab_problems(host, port, passcode):
     """Look at QLab once after the start and return what would keep the remote from working.
     Only reads."""
@@ -1993,6 +2104,8 @@ def main():
     ap.add_argument("--passcode", default=None,
                     help="QLab OSC passcode, if the workspace has one "
                          "(Workspace Settings > Network). Default: none")
+    ap.add_argument("--web-passcode", type=web_passcode, default=None,
+                    help="ask for this passcode on the web page. Separate from the QLab one. Default: none")
     ap.add_argument("--no-browser", action="store_true", help="do not open the page in the browser")
     args = ap.parse_args()
 
@@ -2002,7 +2115,7 @@ def main():
     try:
         if port_taken(local, args.port):     # macOS would let two servers share the port
             raise OSError(errno.EADDRINUSE, "in use")
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, waveforms))
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port)))
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
@@ -2017,7 +2130,8 @@ def main():
     url = f"http://{local}:{args.port}"
     if len(sys.argv) == 1:                   # started without arguments: say what is possible
         print(f"Web Remote for QLab is running: {url}\n"
-              f"To use it from other devices, stop it and start it with --host 0.0.0.0,\n"
+              f"To use it from other devices, stop it and start it with --host 0.0.0.0\n"
+              f"(add --web-passcode <passcode> to protect the page),\n"
               f"then open http://{lan_address() or '<IP of this Mac>'}:{args.port} there.\n"
               f"All options: --help. Stop with Ctrl+C.", flush=True)
     if not args.no_browser:                  # the server is already listening, so the page will load
