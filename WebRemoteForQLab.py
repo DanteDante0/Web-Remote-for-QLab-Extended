@@ -1,0 +1,2033 @@
+#!/usr/bin/env python3
+"""Web Remote for QLab: shows and controls the cue list on any device with a modern browser (computer, tablet, phone).
+
+Runs on the QLab machine. Talks to QLab over OSC/TCP (port 53000, SLIP framing),
+polls the cue list, and serves a web page:
+GO / PANIC / previous / next, workspace name - clock - total, all cues in
+QLab's order with progress behind the time, the selected cue's notes, and the
+selected cue's waveform with a live playhead. Running times move smoothly
+between polls. A bar at the bottom shows/hides notes and waveform and scales
+the whole page (settings are kept in the browser).
+Groups (also nested) are framed and can be folded in the page;
+all are unfolded when the page loads, and folding changes nothing in QLab.
+With several workspaces open in QLab, the workspace name becomes a menu. Each
+browser controls the one chosen there, independently of other browsers.
+Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
+
+If the QLab workspace has an OSC passcode, pass it with --passcode 1234
+(each connection logs in with /connect <passcode>).
+
+QLab has no OSC query for waveforms, so the waveform is read from the cue's media
+file (path from /cue_id/<id>/fileTarget). Files are decoded in memory with macOS's
+AudioToolbox (via ctypes; ffmpeg through a pipe as fallback) - no files are
+written. All media files of the list are decoded in the background and kept in
+RAM (about 0.7 MB per hour of audio), so switching cues is instant.
+
+Optional "Seek": tapping the waveform jumps the selected cue to that spot
+(QLab: pause -> loadActionAt -> resume while running, loadActionAt otherwise). Off by
+default, switched on per page load after a confirmation.
+
+Run it with Python 3.9 or newer (standard library only, no packages to install):
+    python3 WebRemoteForQLab.py            # or ./WebRemoteForQLab.py
+The page http://127.0.0.1:8080 opens in the browser (use --host 0.0.0.0 to reach it from other devices).
+"""
+import sys
+
+if sys.version_info < (3, 9):
+    sys.exit("Web Remote for QLab needs Python 3.9 or newer, this is %d.%d." % sys.version_info[:2])
+
+import argparse
+import ctypes
+import ctypes.util
+import errno
+import json
+import os
+import queue
+import struct
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import webbrowser
+from array import array
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+STATIC_EVERY = 10          # refresh each cue's name/duration/... every N sweeps
+SWEEP_PAUSE = 0.1          # seconds between sweeps
+WORKSPACE_IDLE = 10.0      # stop polling a workspace no page has asked for in this many seconds
+STALE_AFTER = 3.0          # seconds without a finished sweep until QLab counts as not responding
+COMMAND_EXPIRES = 1.0      # seconds after the button press; a later GO is dropped, never sent late
+REPLY_TIMEOUT = 1.0        # seconds to wait for one reply
+
+ENV_RATE = 200             # waveform envelope values per second of audio
+DECODE_RATE = 8000         # sample rate the file is decoded at (mono)
+WAVE_BINS = 1000           # waveform columns sent to the page
+MEDIA_TYPES = ("Audio", "Video")
+
+CUE_ID_RE = re.compile(r"[0-9A-Za-z-]{1,64}")   # QLab unique IDs (UUIDs)
+
+COMMANDS = {
+    "go": "/go",
+    "stop": "/cue/selected/stop",
+    "panic": "/panic",
+    "prev": "/playhead/previous",
+    "next": "/playhead/next",
+}
+
+
+# ---------------------------------------------------------------- OSC / SLIP
+
+def _osc_string(s):
+    b = s.encode("utf-8") + b"\x00"
+    return b + b"\x00" * ((4 - len(b) % 4) % 4)
+
+
+def build_msg(address, *args):
+    """OSC message with float and string arguments."""
+    tags, data = ",", b""
+    for a in args:
+        if isinstance(a, str):
+            tags, data = tags + "s", data + _osc_string(a)
+        else:
+            tags, data = tags + "f", data + struct.pack(">f", a)
+    return _osc_string(address) + _osc_string(tags) + data
+
+
+def parse_msg(data):
+    """Return (address, first string argument or None)."""
+    end = data.index(b"\x00")
+    address = data[:end].decode("utf-8", "replace")
+    i = (end + 4) & ~3
+    if data[i:i + 1] != b",":
+        return address, None
+    tend = data.index(b"\x00", i)
+    tags = data[i + 1:tend].decode("ascii", "replace")
+    i = (tend + 4) & ~3
+    if tags[:1] != "s":
+        return address, None
+    send = data.index(b"\x00", i)
+    return address, data[i:send].decode("utf-8", "replace")
+
+
+SLIP_END, SLIP_ESC, SLIP_ESC_END, SLIP_ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
+
+
+def slip_encode(payload):
+    out = bytearray([SLIP_END])
+    for c in payload:
+        if c == SLIP_END:
+            out += bytes([SLIP_ESC, SLIP_ESC_END])
+        elif c == SLIP_ESC:
+            out += bytes([SLIP_ESC, SLIP_ESC_ESC])
+        else:
+            out.append(c)
+    out.append(SLIP_END)
+    return bytes(out)
+
+
+class PasscodeError(ValueError):
+    pass
+
+
+def connection_problem(e, host, port):
+    """Why QLab cannot be reached, in plain words."""
+    if isinstance(e, socket.gaierror):
+        return f"The QLab machine \"{host}\" was not found (--qlab-host)"
+    if isinstance(e, ConnectionRefusedError):
+        return f"QLab is not reachable on port {port}. Is it open?"
+    if isinstance(e, socket.timeout) or getattr(e, "errno", None) in (
+            errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ETIMEDOUT):
+        return f"The QLab machine {host} does not answer"
+    return "No connection to QLab"
+
+
+class NotSent(Exception):
+    """A command was dropped on purpose: it is too old or QLab is not answering."""
+
+
+class QLabConnection:
+    """One OSC/TCP connection to QLab. request() sends and waits for /reply/<address>.
+    With a workspace ID, everything sent goes to that workspace only."""
+
+    def __init__(self, host, port, passcode=None, workspace=None):
+        self.host, self.port = host, port
+        self.prefix = "/workspace/" + workspace if workspace else ""
+        self.passcode = passcode
+        self.sock = None
+        self.lock = threading.Lock()
+        self.checks = 0
+        self.can_control = True              # False: the passcode (or no passcode) only allows viewing
+        self._frame = bytearray()
+        self._esc = False
+        self._frames = []
+
+    def _connect(self):
+        self.sock = socket.create_connection((self.host, self.port), timeout=2)
+        self.sock.settimeout(REPLY_TIMEOUT)
+        self._frame, self._esc, self._frames = bytearray(), False, []
+        if self.passcode or self.prefix:
+            self._login()
+
+    def _login(self):
+        """/connect <passcode>; QLab answers "ok:view|edit|control" or "badpass"."""
+        try:
+            self.sock.sendall(slip_encode(build_msg(self.prefix + "/connect", *([self.passcode] if self.passcode else []))))
+            deadline = time.monotonic() + REPLY_TIMEOUT
+            while time.monotonic() < deadline:
+                while self._frames:
+                    addr, arg = parse_msg(self._frames.pop(0))
+                    if addr.startswith("/reply") and addr.endswith("/connect") and arg is not None:
+                        result = str(json.loads(arg).get("data", ""))
+                        if result.startswith("ok"):
+                            self.can_control = ":" not in result or "control" in result
+                            return
+                        raise PasscodeError("Wrong QLab passcode (--passcode)" if self.passcode else
+                                            "The workspace needs a passcode (--passcode)")
+                self._read_frames()
+            raise ConnectionError("QLab did not answer /connect")
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def _read_frames(self):
+        data = self.sock.recv(65536)
+        if not data:
+            raise ConnectionError("QLab closed the connection")
+        for c in data:
+            if self._esc:
+                self._frame.append(SLIP_END if c == SLIP_ESC_END else SLIP_ESC if c == SLIP_ESC_ESC else c)
+                self._esc = False
+            elif c == SLIP_ESC:
+                self._esc = True
+            elif c == SLIP_END:
+                if self._frame:
+                    self._frames.append(bytes(self._frame))
+                    self._frame = bytearray()
+            else:
+                self._frame.append(c)
+
+    def send(self, address, *floats):
+        """Fire-and-forget (buttons): send, then drop any replies already waiting."""
+        self.send_many([(address,) + floats])
+
+    def send_many(self, messages):
+        """Send several messages back to back in one write (e.g. pause, loadAt, resume)."""
+        with self.lock:
+            if self.sock is None:
+                self._connect()
+            try:
+                self.sock.sendall(b"".join(slip_encode(build_msg(self.prefix + m[0], *m[1:])) for m in messages))
+                self.sock.setblocking(False)
+                try:
+                    while self.sock.recv(65536):
+                        pass
+                except (BlockingIOError, InterruptedError):
+                    pass
+                finally:
+                    self.sock.settimeout(REPLY_TIMEOUT)
+            except OSError:
+                self.close()
+                raise
+
+    def check_ready(self, deadline):
+        """Return once QLab has just answered on this connection, else raise NotSent.
+
+        Anything written to a QLab that hangs, or to a connection that is gone, would wait and
+        be carried out later. The query alternates, also from one command to the next,
+        because QLab skips every second reply to a repeated one."""
+        for _ in range(4):
+            self.checks += 1
+            address = "/version" if self.checks % 2 else "/cue/playhead/uniqueID"
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                reply = self.request(address, min(0.25, left))
+            except (OSError, ConnectionError):
+                continue                     # connection was gone: the next try opens a new one
+            if reply and reply.get("status") == "denied":
+                self.close()                 # passcode switched on or changed: log in again
+                continue
+            if reply and time.monotonic() < deadline:
+                return
+        self.close()
+        raise NotSent("QLab is not answering")
+
+    def request(self, address, timeout=REPLY_TIMEOUT):
+        """Send address; return the reply's JSON dict, or None on timeout/error reply."""
+        address = self.prefix + address
+        with self.lock:
+            if self.sock is None:
+                self._connect()
+            try:
+                self.sock.settimeout(timeout)
+                self.sock.sendall(slip_encode(build_msg(address)))
+                want = "/reply" + address
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    while self._frames:
+                        addr, arg = parse_msg(self._frames.pop(0))
+                        if addr == want and arg is not None:
+                            return json.loads(arg)
+                    self._read_frames()
+                return None
+            except socket.timeout:
+                self._frames = []
+                return None
+            except (OSError, ConnectionError, ValueError):
+                self.close()
+                raise
+
+
+# ---------------------------------------------------------------- polling
+
+def flatten(cues, out, parent=None):
+    """Cues in QLab's list order; group children follow their group and get its ID as "parent"."""
+    for c in cues:
+        c["parent"] = parent
+        out.append(c)
+        flatten(c.get("cues") or [], out, c["uniqueID"])
+    return out
+
+
+EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "",
+               "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False}
+
+
+def media_key(media):
+    return "%s|%s|%s|%s" % (media.get("file", ""), media.get("start", 0), media.get("end", 0),
+                            media.get("rate", 1))
+
+
+class Poller(threading.Thread):
+    """Reads one workspace over and over; qlab is a connection to that workspace."""
+
+    def __init__(self, qlab, waveforms=None):
+        super().__init__(daemon=True)
+        self.qlab = qlab
+        self.waveforms = waveforms
+        self.state_lock = threading.Lock()
+        self.state = dict(EMPTY_STATE, loading=True, error="Loading workspace ...")
+        self.read_at = time.monotonic()      # when the times in self.state were read
+        self.stopped = False
+        self.static = {}     # uniqueID -> {"name":..., "duration":...}
+        self.media = {}      # uniqueID -> {"type", "file", "start", "end", "rate"}
+        self.media_lock = threading.Lock()
+        self.loaded = {}     # uniqueID -> loaded_at() of the cues that are loaded at a time
+        self.selected = []   # selected cues of the last sweep
+        self.sweeps = 0
+
+    def data(self, address):
+        reply = self.qlab.request(address)
+        if reply and reply.get("status") == "denied":
+            raise PasscodeError("QLab denied access: the workspace needs a passcode (--passcode)")
+        if not reply or reply.get("status") != "ok":
+            return None
+        return reply.get("data")
+
+    def sweep(self):
+        self.sweeps += 1
+        lists = self.data("/cueLists")
+        if lists is None:                    # one lost reply is no reason to report a lost connection
+            self.data("/version")
+            lists = self.data("/cueLists")
+            if lists is None:
+                raise ConnectionError("no reply from QLab")
+        # GO acts on the list that is open in QLab, so that is the one to show
+        current = self.data("/currentCueListID")
+        shown = next((l for l in lists if l["uniqueID"] == current), lists[0] if lists else None)
+        cues = flatten(shown.get("cues") or [], []) if shown else []
+        # one query tells which cues to ask for their times, so long lists stay fast
+        active = self.data("/runningOrPausedCues/uniqueIDs")
+        active = None if active is None else {a.get("uniqueID") for a in active}
+
+        rows = []
+        read_at = time.monotonic()
+        for i, c in enumerate(cues):
+            cid = c["uniqueID"]
+            # a tenth of the list per sweep, so no single sweep takes long
+            refresh = cid not in self.static or (i + self.sweeps) % STATIC_EVERY == 0
+            if refresh:
+                self.static[cid] = {
+                    "name": self.data(f"/cue_id/{cid}/displayName") or c.get("listName") or "",
+                    "duration": self.data(f"/cue_id/{cid}/duration"),
+                    "broken": self.data(f"/cue_id/{cid}/isBroken") is True,   # e.g. missing media file
+                    "continueMode": self.data(f"/cue_id/{cid}/continueMode"),   # 1 auto-continue, 2 auto-follow
+                    "preWait": self.data(f"/cue_id/{cid}/preWait") or 0,
+                    "postWait": self.data(f"/cue_id/{cid}/postWait") or 0,
+                }
+                self.fetch_media(cid, c.get("type", ""))
+            media = self.media_of(cid) or {}
+            st = self.static[cid]
+            ask = active is None or cid in active or st["preWait"] > 0 or st["postWait"] > 0
+            running = ask and self.data(f"/cue_id/{cid}/isRunning") is True
+            paused = ask and self.data(f"/cue_id/{cid}/isPaused") is True
+            panicking = ask and self.data(f"/cue_id/{cid}/isPanicking") is True   # fading out
+            elapsed = self.data(f"/cue_id/{cid}/actionElapsed") if (running or paused) else 0
+            wait, post = self.waits(cid, st, paused, elapsed) if (running or paused) else (None, None)
+            # any cue can be loaded at a time; the selected one is the likeliest, so ask it every sweep
+            loaded = None
+            if not (running or paused) and (refresh or cid in self.loaded or cid in self.selected):
+                loaded = self.loaded_at(cid)
+            if loaded:
+                self.loaded[cid] = loaded
+            else:
+                self.loaded.pop(cid, None)
+            rows.append({
+                "id": cid,
+                "loaded": loaded,
+                "wait": wait,                # {"kind": "pre"|"post", "elapsed", "duration"} while waiting
+                "post": post,                # {"elapsed", "duration"} while the post-wait runs
+                "preWait": st["preWait"], "postWait": st["postWait"] if st["continueMode"] != 2 else 0,
+                "parent": c["parent"],
+                "continueMode": st["continueMode"],
+                "number": c.get("number", ""),
+                "name": st["name"],
+                "type": c.get("type", ""),
+                "color": c.get("colorName", "none"),
+                "flagged": bool(c.get("flagged")),
+                "armed": c.get("armed", True) is not False,
+                "duration": st["duration"],
+                "broken": st["broken"],
+                "running": running,
+                "paused": paused,
+                "panicking": panicking,
+                "elapsed": elapsed,
+                "hasMedia": bool(media.get("file")),
+                "mediaKey": media_key(media),
+                "start": media.get("start", 0), "end": media.get("end", 0), "rate": media.get("rate", 1),
+            })
+
+        playhead_id = self.data("/cue/playhead/uniqueID")           # standby cue, by ID
+        selected = [s.get("uniqueID") for s in (self.data("/selectedCues") or [])]
+        self.selected = selected
+        notes = self.data("/cue/selected/notes") or ""
+        sel = self.selected_info(selected[0], rows, self.sweeps % STATIC_EVERY == 1) if selected else None
+        with self.state_lock:
+            self.read_at = read_at
+            self.state = {"lists": [{"id": l["uniqueID"], "name": l.get("listName") or l.get("name") or "",
+                                     "active": bool(active) and any(c["uniqueID"] in active for c in
+                                                                    flatten(l.get("cues") or [], []))}
+                                    for l in lists],
+                          "listId": shown["uniqueID"] if shown else None,
+                          "readOnly": not self.qlab.can_control, "connected": True, "loading": False, "error": "",
+                          "playheadId": playhead_id, "selectedIds": selected, "notes": notes,
+                          "rows": rows, "sel": sel}
+
+    def loaded_at(self, cid):
+        """Where a cue that has not been started will begin: {"pre", "action", "post"} = seconds
+        already gone of each. None if it begins at the start, as usual."""
+        if self.data(f"/cue_id/{cid}/isLoaded") is not True:
+            return None
+        at = {"pre": self.data(f"/cue_id/{cid}/preWaitElapsed") or 0,
+              "action": self.data(f"/cue_id/{cid}/actionElapsed") or 0,
+              "post": self.data(f"/cue_id/{cid}/postWaitElapsed") or 0}
+        return at if any(at.values()) else None
+
+    def waits(self, cid, st, paused, elapsed):
+        """(wait, post) of one running or paused cue, see sweep(). The post-wait starts together with
+        the cue's own action, so it only counts as waiting once that is over; "post" is its
+        progress from the beginning. For auto-follow QLab sets the post-wait
+        to the cue's duration, so there is nothing to show."""
+        pre, post = st["preWait"], st["postWait"] if st["continueMode"] != 2 else 0
+        if not (pre > 0 or post > 0):
+            return None, None
+        if paused:                           # isActionRunning is always false while paused
+            acting = 0 < (elapsed or 0) < (st["duration"] or 0)
+        else:
+            acting = self.data(f"/cue_id/{cid}/isActionRunning") is True
+        if pre > 0 and not acting:
+            gone = self.data(f"/cue_id/{cid}/preWaitElapsed") or 0
+            if gone < pre:
+                return {"kind": "pre", "elapsed": gone, "duration": pre}, None
+        if post > 0:
+            gone = self.data(f"/cue_id/{cid}/postWaitElapsed") or 0
+            if 0 < gone < post:
+                left = {"elapsed": gone, "duration": post}
+                return (None if acting else dict(left, kind="post")), left
+        return None, None
+
+    def fetch_media(self, cid, ctype):
+        """Media file + trim of one cue; queues the file for background decoding."""
+        media = {"type": ctype, "file": "", "start": 0, "end": 0, "rate": 1}
+        if ctype in MEDIA_TYPES:
+            media.update(file=self.data(f"/cue_id/{cid}/fileTarget") or "",
+                         start=self.data(f"/cue_id/{cid}/startTime") or 0,
+                         end=self.data(f"/cue_id/{cid}/endTime") or 0,
+                         rate=self.data(f"/cue_id/{cid}/rate") or 1)
+        with self.media_lock:
+            self.media[cid] = media
+        if media["file"] and self.waveforms:
+            self.waveforms.prefetch(media["file"])
+        return media
+
+    def selected_info(self, cid, rows, do_static):
+        """Everything the waveform panel needs about the (first) selected cue."""
+        row = next((r for r in rows if r["id"] == cid), None)
+        media = self.media_of(cid)
+        if media is None or (do_static and row is None):
+            ctype = row["type"] if row else (self.data(f"/cue_id/{cid}/type") or "")
+            media = self.fetch_media(cid, ctype)
+        if row is None:     # selected cue outside the shown rows: ask for its live state
+            running = self.data(f"/cue_id/{cid}/isRunning") is True
+            paused = self.data(f"/cue_id/{cid}/isPaused") is True
+            row = {"number": self.data(f"/cue_id/{cid}/number") or "",
+                   "name": self.data(f"/cue_id/{cid}/displayName") or "",
+                   "duration": self.data(f"/cue_id/{cid}/duration"),
+                   "running": running, "paused": paused,
+                   "elapsed": self.data(f"/cue_id/{cid}/actionElapsed") if (running or paused) else 0}
+        elapsed = row["elapsed"]
+        if media["file"] and not (row["running"] or row["paused"]):
+            elapsed = self.data(f"/cue_id/{cid}/actionElapsed") or 0   # e.g. loaded at a time (Seek)
+        return {"id": cid, "number": row["number"], "name": row["name"],
+                "duration": row["duration"], "running": row["running"] and not row.get("wait"),
+                "paused": row["paused"], "elapsed": elapsed, "hasMedia": bool(media["file"]),
+                "mediaKey": media_key(media),
+                "start": media["start"], "end": media["end"], "rate": media["rate"]}
+
+    def media_of(self, cid):
+        with self.media_lock:
+            return self.media.get(cid)
+
+    def run(self):
+        while not self.stopped:
+            try:
+                self.sweep()
+                time.sleep(SWEEP_PAUSE)
+            except PasscodeError as e:
+                self.qlab.close()
+                with self.state_lock:
+                    self.state = dict(self.state, connected=False, loading=False, error=str(e))
+                time.sleep(2.0)
+                continue
+            except (OSError, ConnectionError, ValueError):
+                self.qlab.close()
+                with self.state_lock:
+                    self.state = dict(self.state, connected=False, loading=False, error="")
+                time.sleep(1.0)
+        self.qlab.close()
+
+    def snapshot(self):
+        """The state plus "age": how many seconds ago its elapsed times were read."""
+        with self.state_lock:
+            state = dict(self.state, age=time.monotonic() - self.read_at)
+        if (state["connected"] or state["loading"]) and state["age"] > STALE_AFTER:
+            state.update(connected=False, loading=False, error="QLab is not responding")
+        return state
+
+
+class Workspace:
+    """An open QLab workspace some page is using: its poller and its connection for commands."""
+
+    def __init__(self, hub, wid):
+        self.qlab = QLabConnection(hub.host, hub.port, hub.passcode, wid)
+        self.poller = Poller(QLabConnection(hub.host, hub.port, hub.passcode, wid), hub.waveforms)
+        self.used = time.monotonic()
+        self.poller.start()
+
+    def close(self):
+        self.poller.stopped = True
+        self.qlab.close()
+
+
+class Hub(threading.Thread):
+    """Knows which workspaces are open in QLab and polls those that pages ask for."""
+
+    def __init__(self, host, port, passcode, waveforms):
+        super().__init__(daemon=True)
+        self.host, self.port, self.passcode, self.waveforms = host, port, passcode, waveforms
+        self.lock = threading.Lock()
+        self.online = False
+        self.problem = ""    # why QLab is not reachable
+        self.names = {}      # workspace ID -> name, in QLab's order
+        self.active = {}     # workspace ID -> Workspace
+
+    def run(self):
+        qlab = QLabConnection(self.host, self.port)      # /workspaces needs no passcode
+        while True:
+            try:
+                reply = qlab.request("/workspaces")
+                qlab.request("/version")                 # QLab skips replies to a repeated query
+                if reply and reply.get("status") == "ok":
+                    self.update({w["uniqueID"]: w.get("displayName", "") for w in reply.get("data") or []})
+                elif reply is None:                      # only shown while there was never an answer
+                    self.problem = f"Something answers on port {self.port}, but not like QLab"
+            except (OSError, ConnectionError, ValueError) as e:
+                with self.lock:
+                    self.online, self.problem = False, connection_problem(e, self.host, self.port)
+            time.sleep(1.0)
+
+    def update(self, names):
+        with self.lock:
+            self.online, self.names = True, names
+            for wid, w in list(self.active.items()):
+                if wid not in names or time.monotonic() - w.used > WORKSPACE_IDLE:
+                    self.active.pop(wid).close()
+
+    def get(self, wid):
+        """The Workspace for this ID, or None if it is not open. Without an ID: the only open one.
+        A closed workspace is never replaced by another, so GO cannot reach the wrong one."""
+        with self.lock:
+            if not wid and len(self.names) == 1:
+                wid = next(iter(self.names))
+            if wid not in self.names:
+                return None
+            if wid not in self.active:
+                self.active[wid] = Workspace(self, wid)
+            self.active[wid].used = time.monotonic()
+            return self.active[wid]
+
+    def state(self, wid):
+        """State for the page; without an ID (page just opened) that of the first workspace."""
+        with self.lock:
+            online, names = self.online, dict(self.names)
+        wid = wid or next(iter(names), "")
+        w = self.get(wid)
+        state = w.poller.snapshot() if w else dict(EMPTY_STATE)
+        if not online:
+            state.update(connected=False, loading=False, error=self.problem)
+        elif not w:
+            state["error"] = ("This workspace is no longer open. Choose another one above." if names
+                              else "No workspace is open in QLab")
+        state.update(workspaceId=wid, workspace=names.get(wid, ""), closed=online and not w,
+                     workspaces=[{"id": i, "name": n} for i, n in names.items()])
+        return state
+
+
+# ---------------------------------------------------------------- waveforms
+
+class _ASBD(ctypes.Structure):          # AudioStreamBasicDescription
+    _fields_ = [("mSampleRate", ctypes.c_double), ("mFormatID", ctypes.c_uint32),
+                ("mFormatFlags", ctypes.c_uint32), ("mBytesPerPacket", ctypes.c_uint32),
+                ("mFramesPerPacket", ctypes.c_uint32), ("mBytesPerFrame", ctypes.c_uint32),
+                ("mChannelsPerFrame", ctypes.c_uint32), ("mBitsPerChannel", ctypes.c_uint32),
+                ("mReserved", ctypes.c_uint32)]
+
+
+class _AudioBuffer(ctypes.Structure):
+    _fields_ = [("mNumberChannels", ctypes.c_uint32), ("mDataByteSize", ctypes.c_uint32),
+                ("mData", ctypes.c_void_p)]
+
+
+class _AudioBufferList(ctypes.Structure):
+    _fields_ = [("mNumberBuffers", ctypes.c_uint32), ("mBuffers", _AudioBuffer * 1)]
+
+
+def _fourcc(s):
+    return struct.unpack(">I", s.encode("ascii"))[0]
+
+
+_AT = _CF = None
+
+
+def _audiotoolbox():
+    """Load AudioToolbox/CoreFoundation once (macOS only); None elsewhere."""
+    global _AT, _CF
+    if _AT is None:
+        at, cf = ctypes.util.find_library("AudioToolbox"), ctypes.util.find_library("CoreFoundation")
+        if not at or not cf:
+            _AT = False
+            return None
+        _AT, _CF = ctypes.CDLL(at), ctypes.CDLL(cf)
+        _CF.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+        _CF.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                                                ctypes.c_long, ctypes.c_bool]
+        _CF.CFRelease.argtypes = [ctypes.c_void_p]
+        _AT.ExtAudioFileOpenURL.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        _AT.ExtAudioFileGetProperty.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                                ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+        _AT.ExtAudioFileSetProperty.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                                                ctypes.c_void_p]
+        _AT.ExtAudioFileRead.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+                                         ctypes.POINTER(_AudioBufferList)]
+        _AT.ExtAudioFileDispose.argtypes = [ctypes.c_void_p]
+    return _AT or None
+
+
+def envelope_of(samples, channels, env):
+    """Append one peak (0..255) per DECODE_RATE/ENV_RATE frames of interleaved int16 samples."""
+    blk = (DECODE_RATE // ENV_RATE) * channels
+    for i in range(0, len(samples), blk):
+        seg = samples[i:i + blk]
+        m = max(max(seg), -min(seg))
+        env.append(min(255, m * 255 // 32767))
+
+
+def decode_audiotoolbox(path):
+    at = _audiotoolbox()
+    if not at:
+        raise ValueError("AudioToolbox not available")
+    raw = os.fsencode(path)
+    url = _CF.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), False)
+    if not url:
+        raise ValueError("Invalid path")
+    ref = ctypes.c_void_p()
+    try:
+        if at.ExtAudioFileOpenURL(url, ctypes.byref(ref)) != 0:
+            raise ValueError("File could not be opened")
+        ffmt, size = _ASBD(), ctypes.c_uint32(ctypes.sizeof(_ASBD))
+        if at.ExtAudioFileGetProperty(ref, _fourcc("ffmt"), ctypes.byref(size), ctypes.byref(ffmt)) != 0:
+            raise ValueError("Unknown format")
+        ch = max(1, min(int(ffmt.mChannelsPerFrame), 8))
+        client = _ASBD(DECODE_RATE, _fourcc("lpcm"), 4 | 8, 2 * ch, 1, 2 * ch, ch, 16, 0)  # int16, packed
+        if at.ExtAudioFileSetProperty(ref, _fourcc("cfmt"), ctypes.sizeof(_ASBD), ctypes.byref(client)) != 0:
+            raise ValueError("Format cannot be converted")
+        frames_per_read = (DECODE_RATE // ENV_RATE) * 256
+        buf = ctypes.create_string_buffer(frames_per_read * 2 * ch)
+        env, pending = bytearray(), array("h")
+        blk = (DECODE_RATE // ENV_RATE) * ch
+        while True:
+            abl = _AudioBufferList(1, (_AudioBuffer * 1)(_AudioBuffer(ch, len(buf), ctypes.cast(buf, ctypes.c_void_p))))
+            n = ctypes.c_uint32(frames_per_read)
+            if at.ExtAudioFileRead(ref, ctypes.byref(n), ctypes.byref(abl)) != 0:
+                raise ValueError("Read error")
+            if n.value == 0:
+                break
+            pending.frombytes(buf.raw[:n.value * 2 * ch])
+            full = len(pending) - len(pending) % blk
+            envelope_of(pending[:full], ch, env)
+            del pending[:full]
+        if pending:
+            envelope_of(pending, ch, env)
+        return bytes(env)
+    finally:
+        if ref:
+            at.ExtAudioFileDispose(ref)
+        _CF.CFRelease(url)
+
+
+def decode_ffmpeg(path):
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise ValueError("No audio in this file")
+    proc = subprocess.run([exe, "-nostdin", "-loglevel", "error", "-i", path, "-vn", "-ac", "1",
+                           "-ar", str(DECODE_RATE), "-f", "s16le", "-"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if proc.returncode != 0 or not proc.stdout:
+        raise ValueError("No audio in this file")
+    samples = array("h")
+    samples.frombytes(proc.stdout[:len(proc.stdout) - len(proc.stdout) % 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    env = bytearray()
+    envelope_of(samples, 1, env)
+    return bytes(env)
+
+
+class Waveforms:
+    """Peak envelopes (ENV_RATE values/s, 0..255) of media files, decoded in a background
+    thread and kept in RAM only. A requested file jumps ahead of prefetched ones."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cache = {}       # (path, mtime, size) -> {"status": "pending"|"ok"|"error", "env": bytes}
+        self.jobs = queue.PriorityQueue()
+        self.seq = 0
+        threading.Thread(target=self._worker, daemon=True).start()
+
+    def _entry(self, path, priority):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = (path, st.st_mtime, st.st_size)
+        with self.lock:
+            for old in [k for k in self.cache if k[0] == path and k != key]:
+                del self.cache[old]                       # file changed on disk
+            entry = self.cache.get(key)
+            if entry is None:
+                entry = self.cache[key] = {"status": "pending", "env": b"", "queued": 9}
+            if entry["status"] == "pending" and priority < entry["queued"]:
+                entry["queued"] = priority
+                self.seq += 1
+                self.jobs.put((priority, self.seq, key))
+        return entry
+
+    def prefetch(self, path):
+        self._entry(path, 1)
+
+    def get(self, media):
+        """JSON-able dict for the cue's trimmed region; decodes first if needed."""
+        entry = self._entry(media["file"], 0)
+        if entry is None:
+            return {"status": "error", "message": "File not found"}
+        if entry["status"] != "ok":
+            return {"status": entry["status"], "message": entry.get("message", "")}
+        env = entry["env"]
+        file_len = len(env) / ENV_RATE
+        start = max(0.0, float(media["start"] or 0))
+        end = float(media["end"] or 0)
+        if end <= start or end > file_len:
+            end = file_len
+        a, b = int(start * ENV_RATE), max(int(end * ENV_RATE), int(start * ENV_RATE) + 1)
+        region = env[a:b]
+        peaks = []
+        n = len(region)
+        for i in range(WAVE_BINS):
+            seg = region[i * n // WAVE_BINS:max((i + 1) * n // WAVE_BINS, i * n // WAVE_BINS + 1)]
+            peaks.append(max(seg) if seg else 0)
+        return {"status": "ok", "start": start, "end": end, "peaks": peaks}
+
+    def _worker(self):
+        while True:
+            _, _, key = self.jobs.get()
+            with self.lock:
+                entry = self.cache.get(key)
+            if entry is None or entry["status"] != "pending" or entry.get("busy"):
+                continue
+            entry["busy"] = True
+            try:
+                try:
+                    env = decode_audiotoolbox(key[0])
+                except (OSError, ValueError):
+                    env = decode_ffmpeg(key[0])
+                entry["env"], entry["status"] = env, "ok"
+            except (OSError, ValueError) as e:
+                entry["status"], entry["message"] = "error", str(e)
+
+
+# ---------------------------------------------------------------- web page
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Web Remote for QLab</title>
+<style>
+  :root {
+    --bg:#1b1b1b; --panel:#252525; --row-a:#2c2c2c; --row-b:#272727; --line:#3a3a3a;
+    --text:#e8e8e8; --dim:#8c8c8c; --header:#9a9a9a;
+    --select:#2257d6; --green:#3cb44b; --red:#ff3b30; --yellow:#f5c518; --bar:#0a5c24;
+    --raised:#2e2e2e; --head:#323232; --edge:#5a5a5a; --frame:#858585; --mark:#fff; --inside:#1f3468;
+    --on:#3a3a3a; --on-text:#fff; --on-edge:#8a8a8a; --seek:#e8862a; --seek-bg:#5a3a10; --press:1.5;
+    --go:linear-gradient(#1f3d24,#16301b); --stop:linear-gradient(#4a3a14,#382c0f); --stop-text:#fff;
+    --panic:linear-gradient(#4a1c1a,#381513); --pulse-a:#4a1c1a; --pulse-b:#e0352b; --arrow-edge:#fff; --arrow:#fff;
+    --wave-line:#3a3a3a; --wave-rest:#9a9a9a; --wave-played:#3cb44b; --wave-pos:#fff;
+    --wait:#3cc3d6; --wait-bar:#0d5561; --load-bar:#75691a;
+    color-scheme:dark;
+  }
+  :root.light {
+    --bg:#ececf0; --panel:#fff; --row-a:#fff; --row-b:#f3f3f6; --line:#cfcfd6;
+    --text:#1b1b1b; --dim:#6a6a70; --header:#55555c;
+    --green:#1f8a34; --red:#d42318; --yellow:#a87900; --bar:#a9dfb4;
+    --raised:#f7f7f9; --head:#e2e2e8; --edge:#9a9aa3; --frame:#85858f; --mark:#1b1b1b; --inside:#c9d8fb;
+    --on:#d3d3db; --on-text:#1b1b1b; --on-edge:#77777f; --seek:#b85c00; --seek-bg:#ffe0bd; --press:.85;
+    --go:linear-gradient(#2f9e47,#24833a); --stop:linear-gradient(#f7d25a,#eebd2c); --stop-text:#1b1b1b;
+    --panic:linear-gradient(#dc3d33,#c42a21); --pulse-a:#dc3d33; --pulse-b:#6d0b06; --arrow-edge:#85858f; --arrow:#d0d0d9;
+    --wave-line:#cfcfd6; --wave-rest:#8b8b94; --wave-played:#1f8a34; --wave-pos:#1b1b1b;
+    --wait:#08798b; --wait-bar:#a9e2ea; --load-bar:#efdf8c;
+    color-scheme:light;
+  }
+  /* a selected row is blue with white text in both modes, so it always uses the dark mode's colours */
+  .row.selected { --green:#3cb44b; --red:#ff3b30; --yellow:#f5c518; --bar:#0a5c24; --mark:#fff; --dim:#c3cfee;
+                  --wait:#3cc3d6; --wait-bar:#0d5561; --load-bar:#75691a; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; background:var(--bg); color:var(--text);
+              font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif;
+              -webkit-font-smoothing:antialiased; }
+  html { -webkit-text-size-adjust:100%; text-size-adjust:100%; }
+  /* extra room at the top/bottom so the iPad status bar / home indicator never cover anything */
+  #app { width:100%; max-width:1000px; margin:0 auto;
+         padding:calc(28px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px))
+                 calc(20px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); }
+
+  /* transport: GO / Panic / previous / next */
+  .buttons { display:grid; grid-template-columns:200fr 150fr 150fr 110fr 110fr; gap:12px; height:90px; }
+  .btn { border-radius:10px; display:flex; align-items:center; justify-content:center;
+         font-size:30px; font-weight:600; letter-spacing:.5px; cursor:pointer; user-select:none;
+         -webkit-user-select:none; touch-action:manipulation; transition:filter .06s, transform .06s; }
+  .btn:active, .btn.down { filter:brightness(var(--press)); transform:scale(.98); }
+  #go    { background:var(--go); border:2px solid var(--green); color:#fff; }
+  #stop  { background:var(--stop); border:2px solid var(--yellow); color:var(--stop-text); font-size:24px; }
+  #panic { background:var(--panic); border:2px solid #d9342b; color:#fff; font-size:24px; }
+  #prev, #next { background:var(--arrow); border:2px solid var(--arrow-edge); color:#1b1b1b; font-size:26px; }
+  .small .buttons { gap:8px; }
+  .small #stop, .small #panic { font-size:17px; letter-spacing:0; }
+
+  /* info line: cue list - clock - total */
+  .info { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:8px 12px;
+          margin:12px 0 10px; padding:0 4px; font-size:14px; color:var(--header); }
+  /* dropdowns for the workspace and the cue list; plain text while there is only one to choose */
+  .menu-box { position:relative; min-width:0; }
+  .menu-label { display:flex; align-items:center; gap:8px; color:var(--text); }
+  .menu-name { flex:1; min-width:0; text-align:left; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .menu-arrow { display:none; flex:none; }
+  svg.icon.menu-arrow { width:22px; height:22px; stroke-width:2.8; }
+  .choice .menu-label { cursor:pointer; padding:6px 8px 6px 10px; border:1px solid var(--edge); border-radius:6px;
+                        background:var(--raised); user-select:none; -webkit-user-select:none; }
+  .choice .menu-arrow { display:block; }
+  .open .menu-arrow { transform:rotate(180deg); }
+  .menu { position:absolute; left:0; top:calc(100% + 4px); z-index:10; min-width:100%;
+          max-width:calc(85vw / var(--zoom, 1)); max-height:400px; overflow-y:auto;
+          border:1px solid var(--edge); border-radius:6px; background:var(--raised);
+          box-shadow:0 6px 20px rgba(0,0,0,.45); }
+  .menu div { padding:12px; color:var(--text); cursor:pointer; white-space:nowrap; overflow:hidden;
+              text-overflow:ellipsis; user-select:none; -webkit-user-select:none; }
+  .menu div + div { border-top:1px solid var(--line); }
+  .menu div.current { background:var(--select); color:#fff; }
+  .menu div.active::after { content:" \25B6\FE0E"; color:var(--green); }        /* something is running there */
+  .menu div.current.active::after { color:#fff; }
+  .menu-title { flex:none; color:var(--header); }
+  .menu-box.empty .menu-label { visibility:hidden; }      /* nothing known yet: keep the space */
+  #ws-menu { margin-bottom:10px; font-size:20px; font-weight:600; }      /* the page's heading */
+  #ws-menu .menu-title { font-weight:400; }
+  #ws-menu .menu { font-size:16px; font-weight:400; }
+  .small .menu-title { display:none; }
+  #readonly { display:none; margin-bottom:10px; padding:8px 12px; border-radius:6px; text-align:center;
+              background:var(--seek-bg); color:var(--on-text); border:1px solid var(--seek); font-size:14px; }
+  .readonly #readonly { display:block; }
+  .readonly .btn { opacity:.3; }
+  #clock { text-align:center; font-size:20px; color:var(--text); font-variant-numeric:tabular-nums; min-width:110px; }
+  #total { text-align:right; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-variant-numeric:tabular-nums; }
+  /* connection lost: the last known state stays visible, but grey and frozen, under a message */
+  #list-box { position:relative; }
+  .lost #list-box { min-height:190px; }
+  .lost #list, .lost #notes-panel, .lost #wave-panel { filter:grayscale(1); opacity:.3; }
+  .lost .icon { animation-play-state:paused !important; }
+  #lost { display:none; position:absolute; inset:0; z-index:5; align-items:center; justify-content:center; }
+  .lost #lost { display:flex; }
+  #lost > div { max-width:90%; overflow-wrap:anywhere; padding:18px 26px; border-radius:10px; text-align:center; background:#a3211a;
+                border:2px solid #ff6b61; color:#fff; box-shadow:0 8px 30px rgba(0,0,0,.7); }
+  .loading #lost > div { background:var(--raised); border-color:var(--edge); color:var(--text); }
+  #lost-text { font-size:24px; font-weight:700; }
+  #lost-sub { margin-top:6px; font-size:15px; line-height:21px; font-variant-numeric:tabular-nums; }
+  #toast { position:fixed; left:50%; top:132px; transform:translateX(-50%); z-index:20; width:max-content; max-width:88%; padding:12px 20px;
+           border-radius:8px; background:#e8862a; color:#1b1b1b; font-size:18px; font-weight:700;
+           text-align:center; box-shadow:0 6px 20px rgba(0,0,0,.6); pointer-events:none; }
+  .loading #lost-sub { display:none; }
+
+  /* cue list, styled after QLab's main list */
+  /* Each row is its own grid (as in v6 - selecting by tap works on the iPad).
+     The duration column is sized in "ch" (width of one digit of the current font), so it always
+     fits "00:00.00  -00:00.00" whatever the page size or the iPad's minimum font size (dots,
+     colons and spaces are narrower than 1ch); the name column gives way, never the times.
+     .hours: a cue of 100 minutes or more. .narrow: running cues show the remaining time only. */
+  .list { border:1px solid var(--line); border-radius:6px; overflow:hidden; background:var(--row-b);
+          position:relative; --dur:calc(16ch + 20px); --w:0px; }
+  .list.hours { --dur:calc(18ch + 20px); }
+  .list.narrow { --dur:calc(8ch + 20px); }
+  .list.narrow.hours { --dur:calc(9ch + 20px); }
+  /* .wide: room for the columns with the pre-wait and post-wait */
+  .list.wide { --w:calc(8ch + 24px); }
+  .w-col { display:none !important; }
+  .list.wide .w-col { display:flex !important; }
+  .list.wide .cols { grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--w) var(--dur) var(--w) 38px; }
+  .list.long { max-height:630px; overflow-y:auto; }      /* header + 20 rows, then scroll */
+  .cols { display:grid; align-items:center;
+          grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--dur) 38px; }
+  .head { position:sticky; top:0; z-index:2; height:28px; background:var(--head); border-bottom:1px solid var(--line); color:var(--header);
+          font-size:14px; }   /* same font size as the rows, so the ch-based columns line up */
+  .head > div { font-size:13px; padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
+  .head > div:nth-child(-n+3) { border-left:none; }
+  .head .c-num { justify-content:center; }
+  .head .c-dur { justify-content:flex-end; }
+  .row { scroll-margin:58px 0 30px; height:30px; font-size:14px; position:relative; cursor:pointer; user-select:none;
+         -webkit-user-select:none; touch-action:manipulation; }
+  .row { background:var(--row-b); }
+  .row.odd { background:var(--row-a); }
+  .row.selected { background:var(--select) !important; color:#fff; }
+  .row.disarmed { color:var(--dim); }
+  .row > div { overflow:hidden; white-space:nowrap; }
+  .c-mark { height:100%; position:relative; }
+  .row.playhead .c-mark::before { content:""; position:absolute; left:0; top:4px; bottom:4px;
+           border-left:10px solid var(--mark); border-top:11px solid transparent; border-bottom:11px solid transparent; }
+  .c-status, .c-type { display:flex; align-items:center; justify-content:center; }
+  .c-num { text-align:center; text-overflow:ellipsis; font-variant-numeric:tabular-nums; padding:0 4px; }
+  .c-name, .head > .c-name { padding:0 calc(8px + 4px * var(--i, 0)) 0 36px;
+           text-overflow:ellipsis; }   /* left: room for the fold arrow, right: for the group frames */
+  .c-dur { position:relative; height:24px; margin-right:6px; display:flex; align-items:center;
+           justify-content:flex-end; padding-right:8px; font-size:13px; font-variant-numeric:tabular-nums;
+           border:1px solid transparent; border-radius:3px; }
+  .c-dur .bar { position:absolute; left:0; top:0; bottom:0; width:0; background:var(--bar); }
+  .c-dur span { position:relative; white-space:pre; }
+  .row.running .c-dur:not(.w-col) { border-color:var(--green); }
+  .row.paused  .c-dur:not(.w-col) { border-color:var(--yellow); }
+  .c-dur.wait { border-color:var(--wait) !important; }
+  .row.waiting .c-dur:not(.wait) { border-color:transparent !important; }       /* its own time is not running */
+  .c-dur.wait .bar { background:var(--wait-bar); }
+  .c-dur.loaded { border-color:var(--yellow); }            /* not started, but loaded at a time */
+  .c-dur.loaded .bar { background:var(--load-bar); }
+  .c-auto { position:relative; height:100%; display:flex; align-items:center; justify-content:center; }
+  .head .c-auto { padding:0; }
+  .c-auto svg { position:relative; }
+  .c-auto .bar { position:absolute; left:0; top:3px; bottom:3px; width:0; background:var(--wait-bar); border-radius:3px; }
+  /* Groups: plain nested blocks around the rows, nothing is indented. The frame is drawn on top of
+     the name column only and takes no space; each level (--i) is a little smaller than the one
+     around it. The offsets repeat the widths in .cols, so the font size must be that of the rows. */
+  #rows { font-size:14px; }
+  .group { position:relative; --i:0; }
+  .group .group { --i:1; }
+  .group .group .group { --i:2; }
+  .group .group .group .group { --i:3; }
+  .group::after { content:""; position:absolute; top:1px; bottom:calc(1px + 3px * var(--i));
+                  left:calc(93px + 4ch + 4px * var(--i)); right:calc(var(--dur) + 2 * var(--w) + 41px + 4px * var(--i));
+                  border:1px solid var(--frame); border-radius:5px; pointer-events:none; }
+  /* fold arrow: sits left of the name, the area to tap is much wider */
+  .c-fold { position:absolute; top:0; bottom:0; left:calc(70px + 4ch); width:66px; padding-left:36px;
+            display:flex; align-items:center; }
+  .c-fold svg { transform:rotate(90deg); }
+  .c-fold.folded svg { transform:none; }
+  .list.narrow .c-name { padding-left:24px; }
+  .list.narrow .c-fold { padding-left:26px; width:52px; }
+  /* folded group that hides the playhead / the selected cue */
+  .row.playhead-inside .c-mark::before { content:""; position:absolute; left:1px; top:10px; width:9px; height:9px;
+           border:2px solid var(--mark); border-radius:50%; }
+  .row.selected-inside { background:var(--inside); }
+  .swatch { position:absolute; left:14px; top:0; bottom:0; width:3px; }
+  svg.icon { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.6;
+             stroke-linecap:round; stroke-linejoin:round; }
+  .st-run   { color:var(--green); }
+  .st-pause { color:var(--yellow); }
+  .st-broken{ color:var(--red); }
+  .st-panic { color:var(--red); }
+  .st-wait  { color:var(--wait); }
+  .st-panic svg { animation:spin 1s linear infinite; }
+  .row.panicking .c-dur:not(.w-col) { border-color:var(--red); }
+  #panic.active { animation:panic .6s ease-in-out infinite alternate; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes panic { from { background:var(--pulse-a); } to { background:var(--pulse-b); } }
+  .empty { padding:14px; text-align:center; color:var(--dim); font-size:14px; }
+
+  /* notes of the selected cue */
+  .notes { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
+  .notes .title, .wave .title { height:26px; padding:0 10px; display:flex; align-items:center; font-size:12px;
+                  color:var(--header); border-bottom:1px solid var(--line); background:var(--raised);
+                  text-transform:uppercase; letter-spacing:.6px; }
+  #notes { padding:8px 10px; min-height:60px; max-height:456px; overflow-y:auto; font-size:14px;   /* 20 lines */
+           line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
+
+  /* waveform of the selected cue */
+  .wave { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
+  .wave .title { justify-content:space-between; gap:12px; }
+  .wave .title > span:last-child { flex:none; }          /* the name gives way, never the time */
+  #wave-name { min-width:0; overflow:hidden; white-space:pre; text-overflow:ellipsis; text-transform:none;
+               letter-spacing:0; font-size:13px; color:var(--text); }
+  #wave-time { white-space:pre; font-variant-numeric:tabular-nums; text-transform:none; letter-spacing:0;
+               font-size:13px; color:var(--text); }
+  #wave-box { position:relative; height:130px; }
+  #wave-canvas { position:absolute; inset:0; width:100%; height:100%; }
+  .hidden { display:none !important; }
+
+  /* bottom bar: show/hide panels, page size */
+  /* question before Seek is switched on: lies over the waveform, nothing moves and nothing is blocked */
+  #seek-ask { position:absolute; left:0; right:0; bottom:calc(100% + 12px); z-index:6; padding:14px 16px;
+              border:2px solid var(--seek); border-radius:8px; background:var(--raised); color:var(--text);
+              font-size:15px; line-height:21px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
+  #seek-ask .buttons-row { display:flex; justify-content:flex-end; gap:10px; margin-top:12px; }
+  #seek-yes { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
+  .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .toolbar .spacer { flex:1; }
+  .tbtn { height:40px; min-width:52px; padding:0 14px; border-radius:8px; border:1px solid var(--line);
+          background:var(--raised); color:var(--header); font-size:15px; display:flex; align-items:center;
+          justify-content:center; cursor:pointer; user-select:none; -webkit-user-select:none;
+          touch-action:manipulation; }
+  .tbtn.on { background:var(--on); color:var(--on-text); border-color:var(--on-edge); }
+  .tbtn:active { filter:brightness(var(--press)); }
+  #t-theme svg.icon { width:26px; height:26px; stroke-width:1.4; margin:-4px 0; }
+  #t-scale { min-width:52px; text-align:center; color:var(--header); font-size:14px;
+             font-variant-numeric:tabular-nums; }
+  .tbtn.seek.on { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
+  .wave.seek-on { border-color:var(--seek); box-shadow:0 0 0 1px var(--seek); }
+  .wave.seek-on #wave-canvas { cursor:crosshair; }
+  #seek-badge { display:none; color:var(--seek); font-weight:600; }
+  .wave.seek-on #seek-badge { display:inline; }
+  #wave-msg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+              padding:0 16px; text-align:center; overflow-wrap:anywhere;
+              color:var(--header); font-size:18px; pointer-events:none; }
+</style></head>
+<body><div id="app">
+  <div id="ws-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Workspace:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div>
+  <div class="buttons">
+    <div class="btn" id="go">GO</div>
+    <div class="btn" id="stop">STOP</div>
+    <div class="btn" id="panic">PANIC</div>
+    <div class="btn" id="prev">&#9664;</div>
+    <div class="btn" id="next">&#9654;</div>
+  </div>
+  <div id="toast" class="hidden"></div>
+  <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div id="total"></div></div>
+  <div id="readonly">View only: QLab does not allow this remote to control the show. Start it with another passcode.</div>
+  <div id="list-box">
+  <div class="list" id="list">
+    <div class="cols head"><div></div><div></div><div></div>
+      <div class="c-num">Number</div><div class="c-name">Name</div><div class="c-dur w-col">Pre-wait</div><div class="c-dur">Duration</div><div class="c-dur w-col">Post-wait</div><div class="c-auto" title="Continue mode"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="6.5" r="4.5"/><path d="M12 6.5V22M6 16l6 6 6-6"/></svg></div></div>
+    <div id="rows"></div>
+  </div>
+  <div id="lost"><div><div id="lost-text"></div><div id="lost-sub"></div></div></div>
+  </div>
+  <div class="notes" id="notes-panel"><div class="title">Notes</div><div id="notes"></div></div>
+  <div class="wave" id="wave-panel">
+    <div class="title"><span id="wave-name">Waveform</span><span><span id="seek-badge">SEEK&nbsp;&nbsp;</span><span id="wave-time"></span></span></div>
+    <div id="wave-box"><canvas id="wave-canvas"></canvas><div id="wave-msg"></div></div>
+  </div>
+  <div class="toolbar">
+    <div id="seek-ask" class="hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
+      selected cue to that position, even while it is playing.
+      <div class="buttons-row"><div class="tbtn" id="seek-no">Cancel</div><div class="tbtn" id="seek-yes">Enable Seek</div></div></div>
+    <div class="tbtn" id="t-notes">Notes</div>
+    <div class="tbtn" id="t-wave">Waveform</div>
+    <div class="tbtn seek" id="t-seek">Seek</div>
+    <div class="spacer"></div>
+    <div class="tbtn" id="t-theme"></div>
+    <div class="tbtn" id="t-smaller">A&minus;</div>
+    <div id="t-scale">100%</div>
+    <div class="tbtn" id="t-bigger">A+</div>
+  </div>
+</div>
+<script>
+const SVG = {
+  run:   '<svg class="icon" viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><path d="M6 4l14 8-14 8z"/></svg>',
+  pause: '<svg class="icon" viewBox="0 0 24 24" style="fill:currentColor;stroke:none"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg>',
+  wait:  '<svg class="icon" viewBox="0 0 24 24"><path d="M7 3h10M7 21h10M8 3c0 5 8 6 8 9s-8 4-8 9M16 3c0 5-8 6-8 9s8 4 8 9"/></svg>',
+  panic: '<svg class="icon" viewBox="0 0 24 24" style="stroke-width:2.6"><circle cx="12" cy="12" r="8.5" opacity=".3"/><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5"/></svg>',
+  fold:  '<svg class="icon" viewBox="0 0 24 24" style="stroke-width:2.4"><path d="M9 5l7 7-7 7"/></svg>',
+  broken:'<svg class="icon" viewBox="0 0 24 24" style="stroke-width:1.8"><path d="M5 5l14 14M19 5L5 19"/></svg>',
+};
+// QLab's continueMode (0 = none). Own icons: an arrow, and an arrow starting from a bar (= the cue's end)
+const AUTO = {
+  1: {title:"Auto-continue", svg:'<svg class="icon" viewBox="0 0 24 24"><path d="M12 2v20M6 16l6 6 6-6"/></svg>'},
+  2: {title:"Auto-follow",   svg:'<svg class="icon" viewBox="0 0 24 24"><path d="M5 3h14M12 3v19M6 16l6 6 6-6"/></svg>'},
+};
+// One icon per cue type. These are our own drawings, on purpose not copies of QLab's icons.
+// Keys: QLab's type name in lower case, letters only ("MIDI File" -> "midifile").
+const TYPES = {
+  group:   '<path d="M3 6.5h6l2 2.5h10v10H3z"/>',                                            // folder
+  audio:   '<path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/><path d="M19 6a8.5 8.5 0 0 1 0 12"/>',
+  mic:     '<rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v4"/>',
+  video:   '<rect x="3" y="4" width="18" height="16" rx="1"/><path d="M7 4v16M17 4v16M3 8h4M3 12h4M3 16h4M17 8h4M17 12h4M17 16h4"/>',
+  camera:  '<circle cx="12" cy="9.5" r="7"/><circle cx="12" cy="9.5" r="2.6"/><path d="M12 16.5v4M7 21h10"/>',   // webcam
+  text:    '<path d="M5 7V4h14v3M12 4v16M9 20h6"/>',
+  light:   '<path d="M8.5 3h7l2.5 8H6zM12 15v5.5M7.5 14.5L5 19.5M16.5 14.5l2.5 5"/>',        // spotlight
+  fade:    '<path d="M3 5c10 0 8 14 18 14"/>',                                        // level going down
+  network: '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5V12M5 16.5V12h14v4.5"/>',
+  midi:    '<rect x="3" y="5" width="18" height="14" rx="1"/><path d="M9 13v6M15 13v6"/><path d="M9 5v8M15 5v8" stroke-width="3.6" stroke-linecap="butt"/>',   // piano keys
+  midifile:'<path d="M5 2.5h9l5 5v14H5zM14 2.5v5h5"/><circle cx="10.2" cy="16.5" r="1.8"/><path d="M12 16.5V10.5l3 1.2"/>',
+  timecode:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10v4M9 10v4M15 10v4M18 10v4M12 10.5v.01M12 13.5v.01"/>',  // digits
+  start:   '<path d="M7 4.5l12 7.5-12 7.5z"/>',
+  stop:    '<rect x="5" y="5" width="14" height="14" rx="1"/>',
+  pause:   '<rect x="5.5" y="4.5" width="4.5" height="15" rx="1"/><rect x="14" y="4.5" width="4.5" height="15" rx="1"/>',
+  load:    '<path d="M12 3v11M7.5 10l4.5 4.5 4.5-4.5M4 15.5V20h16v-4.5"/>',                  // into a tray
+  reset:   '<path d="M4.5 4v5.5H10M4.8 9.3A8 8 0 1 1 4 13.5"/>',
+  devamp:  '<path d="M13.5 18.2a7 7 0 1 1 0-12.4M10 12h11.5M17.5 8l4 4-4 4"/>',              // out of the loop
+  goto:    '<path d="M3 18C3 6 16 5 19.5 14M20.5 7.5l-1 6.7-6.2-2.4"/>',                     // jump
+  target:  '<circle cx="12" cy="12" r="6.5"/><path d="M12 2v6M12 16v6M2 12h6M16 12h6"/>',    // crosshair
+  arm:     '<rect x="2" y="6.5" width="20" height="11" rx="5.5"/><circle cx="16.5" cy="12" r="2.6" fill="currentColor"/>',   // switch on
+  disarm:  '<rect x="2" y="6.5" width="20" height="11" rx="5.5"/><circle cx="7.5" cy="12" r="2.6"/>',                        // switch off
+  wait:    '<circle cx="12" cy="12" r="9"/><path d="M12 6.5V12l3.8 2.3"/>',
+  memo:    '<path d="M4 3.5h16v11l-6 6H4zM20 14.5h-6v6M8 8h8M8 12h5"/>',                     // sticky note
+  script:  '<path d="M7.5 7L2.5 12l5 5M16.5 7l5 5-5 5M13.8 5l-3.6 14"/>',
+};
+function typeIcon(type) {
+  const body = TYPES[String(type).toLowerCase().replace(/[^a-z]/g, "")] || '<circle cx="12" cy="12" r="6"/>';
+  return '<svg class="icon" viewBox="0 0 24 24">' + body + '</svg>';
+}
+const COLORS = { red:"#d0342c", orange:"#e8862a", green:"#3cb44b", blue:"#2f6fd6", purple:"#8e4fd0" };
+
+function two(v) { return String(v).padStart(2, "0"); }
+// QLab style: mm:ss.cc
+function fmt(s) {
+  if (typeof s !== "number" || isNaN(s)) return "";
+  const neg = s < 0; s = Math.abs(s);
+  const m = Math.floor(s / 60), r = s - m * 60;
+  return (neg ? "-" : "") + two(m) + ":" + (r < 10 ? "0" : "") + r.toFixed(2);
+}
+function fmtTotal(s) {
+  return Math.floor(s / 3600) + ":" + two(Math.floor((s % 3600) / 60)) + ":" + two(Math.floor(s % 60));
+}
+// ---------------------------------------------------------------- sending
+let toastTimer = null;
+function toast(text) {
+  const t = document.getElementById("toast");
+  t.textContent = text; t.classList.remove("hidden");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add("hidden"), 3000);
+}
+let serverNow = null, serverNowAt = 0;         // the server's clock, from the last poll
+const waiting = new Set();
+// Send one action. It carries the time of the press and the server drops it when it arrives late,
+// so nothing pressed during a connection problem is carried out afterwards.
+async function post(path, label) {
+  const at = serverNow === null ? null : serverNow + (performance.now() - serverNowAt) / 1000;
+  // PANIC is always tried, everything else only with a working connection
+  if (at === null || (lost !== null && label !== "PANIC")) { toast(label + " not sent: no connection"); return false; }
+  if (readOnly) { toast(label + " not sent: view only"); return false; }
+  if (label === "GO" && waiting.has(label)) return false;      // the first GO is still on its way
+  waiting.add(label);
+  const abort = new AbortController(), timer = setTimeout(() => abort.abort(), 1500);
+  try {
+    const url = api(path);
+    const res = await fetch(url + "&at=" + at.toFixed(3), {method: "POST", signal: abort.signal});
+    if (res.ok) return true;
+    toast(label + " not sent: " + await res.text());
+  } catch (e) {
+    toast(label + " not confirmed: check QLab before pressing again");
+  } finally { clearTimeout(timer); waiting.delete(label); }
+  return false;
+}
+function tickClock() {
+  const d = new Date();
+  document.getElementById("clock").textContent = [d.getHours(), d.getMinutes(), d.getSeconds()].map(two).join(":");
+}
+setInterval(tickClock, 250); tickClock();
+
+// ---------------------------------------------------------------- connection lost
+let lost = null;                      // null = connected, else when the connection was lost
+function setLost(text, loading) {
+  const app = document.getElementById("app");
+  app.classList.toggle("lost", !!text);
+  app.classList.toggle("loading", !!text && !!loading);
+  if (!text) { lost = null; return; }
+  if (lost === null) for (const l of liveRows) showRowTime(l, l.elapsed);     // last time QLab reported
+  if (lost === null || loading) lost = Date.now();
+  document.getElementById("lost-text").textContent = text;
+  showLostTime();
+}
+function showLostTime() {
+  if (lost === null) return;
+  const s = Math.floor((Date.now() - lost) / 1000);
+  const known = lastState && lastState.rows.length;
+  document.getElementById("lost-sub").textContent = "for " + Math.floor(s / 60) + ":" + two(s % 60) +
+    (known ? " - showing the last known state. Cues may still be running." : "");
+}
+setInterval(showLostTime, 250);
+
+function el(tag, cls) { const e = document.createElement(tag); if (cls) e.className = cls; return e; }
+
+// ---------------------------------------------------------------- workspace
+// The workspace this page controls. It is sent with every request, so other browsers can use
+// another one. Remembered for the next visit; "" = let the server pick the first one.
+let ws = localStorage.getItem("qlabRemoteWorkspace") || "";
+let wsFixed = false;                  // true once shown: from then on only the user changes it
+function api(path) { return path + (path.includes("?") ? "&" : "?") + "ws=" + encodeURIComponent(ws); }
+function setWorkspace(id) {
+  ws = id; wsFixed = true;
+  localStorage.setItem("qlabRemoteWorkspace", id);
+}
+
+// A dropdown: update() shows the entries [{id, name, active}], pick(id) is called for a choice.
+const menus = [];
+function makeMenu(id, pick) {
+  const box = document.getElementById(id), menu = box.querySelector(".menu"), label = box.querySelector(".menu-label");
+  let shown = null;
+  const self = {
+    box, isOpen: () => !menu.classList.contains("hidden"),
+    show(on) { menu.classList.toggle("hidden", !on); box.classList.toggle("open", on); },
+    update(list, current, text, choice) {
+      const key = JSON.stringify([list, current, text, choice]);
+      if (key === shown) return;
+      shown = key;
+      const name = label.querySelector(".menu-name");
+      name.textContent = name.title = text;
+      box.classList.toggle("choice", choice);
+      box.classList.toggle("empty", !text);
+      if (!choice) self.show(false);
+      menu.replaceChildren(...list.map(x => {
+        const e = el("div", (x.id === current ? "current" : "") + (x.active ? " active" : ""));
+        e.textContent = e.title = x.name || "Untitled"; e.dataset.id = x.id;
+        return e;
+      }));
+    },
+  };
+  label.addEventListener("click", () => { if (box.classList.contains("choice")) self.show(!self.isOpen()); });
+  menu.addEventListener("click", ev => {
+    const id = ev.target.dataset.id;
+    if (!id) return;
+    self.show(false); pick(id);
+  });
+  document.addEventListener("pointerdown", ev => { if (!box.contains(ev.target)) self.show(false); });
+  menus.push(self);
+  return self;
+}
+const wsMenu = makeMenu("ws-menu", id => {
+  if (id === ws) return;
+  setWorkspace(id);
+  // nothing of the old workspace stays on screen, and Seek starts switched off again
+  pendingAt = 0; press = null; focusId = null; rowsKey = null; seekOn = false; applySeek(); askSeek(false);
+  document.getElementById("list").scrollTop = 0;
+  const list = lastState.workspaces;
+  render({connected: false, loading: true, error: "Loading workspace ...", rows: [], workspaces: list, workspaceId: id,
+          workspace: (list.find(w => w.id === id) || {}).name});
+});
+// The cue list is switched in QLab itself, because GO always acts on QLab's current list.
+const listMenu = makeMenu("list-menu", id => { if (id !== listId) post("/list/" + encodeURIComponent(id), "Cue list"); });
+let listId = null, readOnly = false;
+function renderMenus(st) {
+  const list = st.workspaces || [], choice = list.length > 1 || (st.closed && list.length > 0);
+  wsMenu.update(list, st.workspaceId, st.workspace || (choice ? "Choose workspace" : ""), choice);
+  const lists = st.lists || [];
+  if (st.listId !== listId) { listId = st.listId; pendingAt = 0; focusId = null; document.getElementById("list").scrollTop = 0; }
+  listMenu.update(lists, listId, lists.length ? (lists.find(l => l.id === listId) || {}).name || "Untitled" : "", lists.length > 1);
+  readOnly = !!st.readOnly;
+  document.getElementById("app").classList.toggle("readonly", readOnly);
+}
+
+let pendingSel = null, pendingAt = 0;
+let qlabSel = [], rowOrder = [];      // QLab's selection and the cue order, from the last poll
+let liveRows = [], stateAt = 0;       // running/paused rows, updated every frame
+let lastState = null;
+let rowsKey = null;                   // what the rows on screen were built from; null = build again
+let wide = false;                     // much width: own columns for the pre-wait and post-wait
+let narrow = false;                   // little width: running cues show the remaining time only
+let press = null;                     // finger on a row that may become a tap
+let focusId = null;                   // cue the list was last scrolled to
+// Scroll the list (not the page) so that this cue, or the folded group hiding it, is visible.
+function scrollToCue(id) {
+  const list = document.getElementById("list");
+  const row = document.querySelector('#rows .row[data-id="' + CSS.escape(hiddenIn.get(id) || id) + '"]');
+  if (!row) return;
+  let y = 0;
+  for (let e = row; e && e !== list; e = e.offsetParent) y += e.offsetTop;
+  const top = y - 58, bottom = y + 60 - list.clientHeight;      // header / one more row stay in view
+  if (list.scrollTop > top) list.scrollTop = top;
+  else if (list.scrollTop < bottom) list.scrollTop = bottom;
+}
+const folded = new Set();             // folded groups by cue ID; every page load starts unfolded
+let hiddenIn = new Map();             // cue inside a folded group -> the visible group row
+function toggleFold(id) {
+  if (!folded.delete(id)) folded.add(id);
+  if (lastState) render(lastState, stateAt);
+}
+// at = when this state arrived (running times are counted from there)
+// The PANIC button pulses while cues fade out, whoever pressed it, and briefly after every PANIC
+// sent from here (so there is feedback even if nothing was running).
+let panicking = false, panicSentAt = -1e9;
+function showPanic() {
+  document.getElementById("panic").classList.toggle("active", panicking || performance.now() - panicSentAt < 700);
+}
+function render(st, at = performance.now()) {
+  lastState = st;
+  stateAt = at;
+  setLost(st.connected ? null : st.error || "No connection to QLab", st.loading);
+  renderMenus(st);
+  panicking = st.connected && st.rows.some(c => c.panicking);
+  showPanic();
+  // a click is shown at once; QLab's own selection takes over after a short moment
+  qlabSel = st.selectedIds || [];
+  const groups = new Set(st.rows.map(c => c.parent));      // rows that have children
+  hiddenIn = new Map();
+  for (const c of st.rows) {                               // parents always come first
+    if (hiddenIn.has(c.parent)) hiddenIn.set(c.id, hiddenIn.get(c.parent));
+    else if (folded.has(c.parent)) hiddenIn.set(c.id, c.parent);
+  }
+  // what a folded group hides is shown on its own row
+  const inside = new Map();
+  for (const c of st.rows) {
+    const g = hiddenIn.get(c.id);
+    if (!g) continue;
+    const i = inside.get(g) || {};
+    inside.set(g, {panicking: i.panicking || c.panicking, waiting: i.waiting || !!c.wait, running: i.running || c.running, paused: i.paused || c.paused, broken: i.broken || c.broken});
+  }
+  rowOrder = st.rows.map(c => c.id).filter(id => !hiddenIn.has(id));
+  const sel = new Set(Date.now() - pendingAt < 600 ? [pendingSel] : qlabSel);
+  // Rows are only built again when something other than the elapsed times changed, and never
+  // under a finger: the browser would lose the tap.
+  const key = JSON.stringify([st.rows.map(c => ({...c, elapsed: 0, wait: c.wait && {...c.wait, elapsed: 0}, post: c.post && {...c.post, elapsed: 0}})), [...sel], st.playheadId, st.connected, [...folded]]);
+  const held = press && Date.now() - press.at < 3000;
+  if (key !== rowsKey && !held) { rowsKey = key; buildRows(st, sel, groups, inside); }
+  const now = new Map(st.rows.map(c => [c.id, c]));
+  for (const l of liveRows) {
+    const c = now.get(l.id), part = c && l.of ? c[l.of] : c, e = part && part.elapsed;
+    if (typeof e === "number") { l.elapsed = e; showRowTime(l, l.moving && lost === null ? e + (performance.now() - at) / 1000 : e); }
+  }
+  const focus = [...sel][0];
+  if (!held && focus !== focusId) { focusId = focus; if (focus) scrollToCue(focus); }
+  const notes = document.getElementById("notes");
+  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; }
+  rowById = new Map(st.rows.map(c => [c.id, c]));
+  if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
+  else updateWave(st.sel);
+  wRecvAt = at;
+  prefetchWaves();
+}
+
+function buildRows(st, sel, groups, inside) {
+  liveRows = [];
+  const frag = document.createDocumentFragment();
+  const kidsOf = new Map();           // group ID -> element its children go into
+  let total = 0, shown = 0;
+  for (const c of st.rows) {
+    const dur = typeof c.duration === "number" ? c.duration : null;
+    if (dur !== null) total += dur;
+    if (hiddenIn.has(c.id)) continue;
+    const isGroup = groups.has(c.id), hid = inside.get(c.id) || {};
+    const r = el("div", "cols row");
+    if (shown++ % 2 === 0) r.classList.add("odd");
+    r.dataset.id = c.id;
+    if (c.id === st.playheadId) r.classList.add("playhead");
+    if (sel.has(c.id)) r.classList.add("selected");
+    if (hiddenIn.get(st.playheadId) === c.id) r.classList.add("playhead-inside");
+    if ([...sel].some(id => hiddenIn.get(id) === c.id)) r.classList.add("selected-inside");
+    if (c.running) r.classList.add("running");
+    if (c.paused) r.classList.add("paused");
+    if (c.panicking) r.classList.add("panicking");
+    if (c.wait) r.classList.add("waiting");
+    if (!c.armed) r.classList.add("disarmed");
+
+    const mark = el("div", "c-mark");
+    const status = el("div", "c-status");
+    if (c.panicking || hid.panicking) {
+      status.innerHTML = SVG.panic; status.classList.add("st-panic");
+      // keep turning evenly when the rows are built again
+      status.firstChild.style.animationDelay = -(performance.now() % 1000) + "ms";
+    }
+    else if (c.wait) { status.innerHTML = SVG.wait; status.classList.add("st-wait"); }
+    else if (c.running || hid.running){ status.innerHTML = SVG.run;    status.classList.add("st-run"); }
+    else if (c.paused || hid.paused)  { status.innerHTML = SVG.pause;  status.classList.add("st-pause"); }
+    else if (hid.waiting)             { status.innerHTML = SVG.wait;   status.classList.add("st-wait"); }
+    else if (c.broken || hid.broken)  { status.innerHTML = SVG.broken; status.classList.add("st-broken"); }
+    const type = el("div", "c-type"); type.innerHTML = typeIcon(c.type); type.title = c.type;
+    const num = el("div", "c-num"); num.textContent = num.title = c.number;
+    const name = el("div", "c-name"); name.textContent = name.title = c.name || "";
+    const durEl = el("div", "c-dur"); const bar = el("div", "bar"); const txt = el("span");
+    durEl.append(bar, txt);
+    const elapsed = typeof c.elapsed === "number" ? c.elapsed : 0;
+    if (c.wait && !wide) {
+      durEl.classList.add("wait");
+      const live = {id: c.id, of: "wait", txt, bar, elapsed: c.wait.elapsed, dur: c.wait.duration, moving: !c.paused,
+                    label: c.wait.kind === "pre" ? "Pre" : "Post"};
+      liveRows.push(live); showRowTime(live, live.elapsed);
+    } else if ((c.running || c.paused) && !c.wait && dur && dur > 0) {
+      const live = {id: c.id, txt, bar, elapsed, dur, moving: c.running && !c.paused};
+      liveRows.push(live); showRowTime(live, elapsed);
+    } else if (c.loaded && c.loaded.action > 0 && dur > 0) {
+      durEl.classList.add("loaded"); showRowTime({txt, bar, dur}, c.loaded.action);
+    } else if (c.loaded && !wide && c.preWait > 0 && c.loaded.pre < c.preWait) {
+      durEl.classList.add("loaded"); showRowTime({txt, bar, dur: c.preWait, label: "Pre"}, c.loaded.pre);
+    } else {
+      txt.textContent = fmt(dur);
+    }
+    const auto = el("div", "c-auto"); const mode = AUTO[c.continueMode];
+    if (mode) { auto.innerHTML = mode.svg; auto.title = mode.title; }
+    if (c.post && c.continueMode === 1 && !wide) {     // fills up until the next cue is started
+      const fill = el("div", "bar"); auto.prepend(fill);
+      const live = {id: c.id, of: "post", bar: fill, elapsed: c.post.elapsed, dur: c.post.duration, moving: !c.paused};
+      liveRows.push(live); showRowTime(live, live.elapsed);
+    }
+    if (wide) {
+      r.append(mark, status, type, num, name, waitCell(c, "wait", c.preWait, c.wait && c.wait.kind === "pre"), durEl,
+               waitCell(c, "post", c.postWait, c.post), auto);
+    } else r.append(mark, status, type, num, name, durEl, auto);
+    if (isGroup) {
+      const fold = el("div", "c-fold" + (folded.has(c.id) ? " folded" : ""));
+      fold.innerHTML = SVG.fold;
+      r.append(fold);
+    }
+    if (COLORS[c.color]) { const sw = el("div", "swatch"); sw.style.background = COLORS[c.color]; r.append(sw); }
+    const into = kidsOf.get(c.parent) || frag;
+    if (isGroup) {
+      const g = el("div", "group"), kids = el("div", "kids");
+      g.append(r, kids); into.append(g); kidsOf.set(c.id, kids);
+    } else {
+      into.append(r);
+    }
+  }
+  if (!st.rows.length) { const e = el("div", "empty"); e.textContent = st.connected ? "No cues" : ""; frag.append(e); }
+  document.getElementById("rows").replaceChildren(frag);
+  const list = document.getElementById("list");
+  list.classList.toggle("long", shown > 20);
+  list.classList.toggle("hours", st.rows.some(c => c.duration >= 6000));
+  document.getElementById("total").textContent = "Total " + fmtTotal(total);
+}
+
+// Pre-wait or post-wait of one cue: its length, or bar and countdown while it runs (c[of] has the progress)
+function waitCell(c, of, length, runs) {
+  const cell = el("div", "c-dur w-col"), bar = el("div", "bar"), txt = el("span");
+  cell.append(bar, txt);
+  if (runs) {
+    cell.classList.add("wait");
+    const live = {id: c.id, of, txt, bar, elapsed: c[of].elapsed, dur: c[of].duration, moving: !c.paused, left: true};
+    liveRows.push(live); showRowTime(live, live.elapsed);
+  } else if (length > 0) {
+    const gone = c.loaded ? c.loaded[of === "wait" ? "pre" : "post"] : 0;
+    if (gone > 0) { cell.classList.add("loaded"); showRowTime({txt, bar, dur: length, left: true}, gone); }
+    if (!(gone > 0 && gone < length)) txt.textContent = fmt(length);      // all gone: full bar and the length
+  }
+  return cell;
+}
+
+function showRowTime(live, e) {
+  e = Math.min(e, live.dur);
+  if (live.left) live.txt.textContent = "-" + fmt(Math.max(live.dur - e, 0));
+  else if (live.label) live.txt.textContent = (narrow ? "" : live.label + "-wait  ") + "-" + fmt(Math.max(live.dur - e, 0));
+  else if (live.txt) live.txt.textContent = (narrow ? "-" : fmt(e) + "  -") + fmt(Math.max(live.dur - e, 0));
+  live.bar.style.width = (e / live.dur * 100) + "%";
+}
+// same interpolation as the waveform playhead: last reported time + time since it arrived
+function tickRows() {
+  if (lost !== null) return;          // nobody knows how far the cues are: do not pretend
+  const dt = (performance.now() - stateAt) / 1000;
+  for (const l of liveRows) if (l.moving) showRowTime(l, l.elapsed + dt);
+}
+
+// ---------------------------------------------------------------- waveform
+let wSel = null, wRecvAt = 0;          // last selected-cue info and when it arrived
+let wKey = null, wData = null, wRetry = null;
+const waveCache = new Map();          // waveKey -> waveform data (kept for the page's lifetime)
+let rowById = new Map();
+// cues with the same file and the same start/end share one waveform
+function waveKey(c) { return c && c.hasMedia ? c.mediaKey : null; }
+function updateWave(sel) {
+  wSel = sel || null; wRecvAt = performance.now();
+  const nameEl = document.getElementById("wave-name");
+  nameEl.textContent = nameEl.title = sel ? ((sel.number ? sel.number + "  " : "") + (sel.name || "")) : "Waveform";
+  const key = waveKey(sel) || (sel ? "no media" : "no cue");
+  if (key === wKey) return;
+  wKey = key; wData = null; clearTimeout(wRetry);
+  if (!sel) setMsg("No cue selected");
+  else if (!sel.hasMedia) setMsg("No media file");
+  else if (waveCache.has(key)) { wData = waveCache.get(key); setMsg(""); }
+  else { setMsg("Loading waveform ..."); loadWave(key, sel.id); }
+}
+// load the other cues' waveforms quietly in the background, one at a time
+let prefetching = false;
+async function prefetchWaves() {
+  if (prefetching) return;
+  prefetching = true;
+  try {
+    for (const c of rowById.values()) {
+      const key = waveKey(c);
+      if (!key || waveCache.has(key)) continue;
+      const res = await fetch(api("/waveform/" + encodeURIComponent(c.id)), {cache: "no-store"});
+      if (!res.ok) continue;
+      const d = await res.json();
+      if (d.status === "ok") waveCache.set(key, d);
+      else if (d.status === "pending") { setTimeout(() => { prefetching = false; prefetchWaves(); }, 500); return; }
+    }
+  } catch (e) {}
+  prefetching = false;
+}
+async function loadWave(key, id) {
+  if (waveCache.has(key)) { wData = waveCache.get(key); setMsg(""); return; }   // came in for another cue
+  try {
+    const res = await fetch(api("/waveform/" + encodeURIComponent(id)), {cache: "no-store"});
+    if (key !== wKey) return;
+    const d = res.ok ? await res.json() : {status: "pending"};
+    if (key !== wKey) return;
+    if (d.status === "ok") { waveCache.set(key, d); wData = d; setMsg(""); }
+    else if (d.status === "error") setMsg(d.message || "No waveform");
+    else wRetry = setTimeout(() => loadWave(key, id), 400);
+  } catch (e) {
+    if (key === wKey) wRetry = setTimeout(() => loadWave(key, id), 1000);
+  }
+}
+function setMsg(t) { document.getElementById("wave-msg").textContent = t; }
+
+// position inside the cue in seconds, moving smoothly between two polls
+function wavePos() {
+  if (!wSel) return 0;
+  let e = typeof wSel.elapsed === "number" ? wSel.elapsed : 0;
+  if (wSel.running && !wSel.paused && !wSel.wait && lost === null) e += (performance.now() - wRecvAt) / 1000;
+  const dur = typeof wSel.duration === "number" && wSel.duration > 0 ? wSel.duration : null;
+  return dur ? Math.min(e, dur) : e;
+}
+
+function frame() {
+  tickRows();
+  if (view.wave) drawWave();
+  requestAnimationFrame(frame);
+}
+function drawWave() {
+  const cv = document.getElementById("wave-canvas");
+  const dpr = (window.devicePixelRatio || 1) * view.scale;
+  const W = Math.round(cv.clientWidth * dpr), H = Math.round(cv.clientHeight * dpr);
+  if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+  const g = cv.getContext("2d");
+  g.clearRect(0, 0, W, H);
+  const tEl = document.getElementById("wave-time");
+  if (!wSel) { tEl.textContent = ""; return; }
+
+  const pos = wavePos();
+  const dur = typeof wSel.duration === "number" ? wSel.duration : 0;
+  tEl.textContent = fmt(pos) + "  -" + fmt(Math.max(dur - pos, 0));
+
+  const mid = H / 2;
+  let frac = 0;
+  if (wData) {                             // without a waveform there is a message here instead
+    g.fillStyle = waveColors.line; g.fillRect(0, Math.round(mid), W, Math.max(1, Math.round(dpr)));   // centre line
+    const len = (wData.end - wData.start) || 1;
+    frac = Math.max(0, Math.min(1, pos * (wSel.rate || 1) / len));
+    const P = wData.peaks, n = P.length, playedX = frac * W;
+    for (let x = 0; x < W; x++) {
+      const i0 = Math.floor(x * n / W), i1 = Math.max(Math.floor((x + 1) * n / W), i0 + 1);
+      let m = 0;
+      for (let i = i0; i < i1 && i < n; i++) if (P[i] > m) m = P[i];
+      const h = Math.max(1, (m / 255) * (mid - 4 * dpr));
+      g.fillStyle = x < playedX ? waveColors.played : waveColors.rest;
+      g.fillRect(x, mid - h, 1, h * 2);
+    }
+  } else if (dur > 0) {
+    frac = Math.max(0, Math.min(1, pos / dur));
+  }
+  if (wData || dur > 0) {                  // playhead
+    const x = Math.round(frac * (W - 2 * dpr));
+    g.fillStyle = waveColors.pos; g.fillRect(x, 0, Math.max(2, Math.round(2 * dpr)), H);
+  }
+}
+
+// ---------------------------------------------------------------- seek (tap in the waveform)
+// Never remembered: every page load starts with Seek off.
+let seekOn = false;
+function applySeek() {
+  document.getElementById("t-seek").classList.toggle("on", seekOn);
+  document.getElementById("wave-panel").classList.toggle("seek-on", seekOn);
+}
+// Not confirm(): that would freeze the whole page, times included, while the show goes on.
+function askSeek(on) { document.getElementById("seek-ask").classList.toggle("hidden", !on); }
+function seekAsked() { return !document.getElementById("seek-ask").classList.contains("hidden"); }
+document.getElementById("t-seek").addEventListener("click", () => {
+  if (seekOn) { seekOn = false; applySeek(); } else askSeek(!seekAsked());
+});
+document.getElementById("seek-no").addEventListener("click", () => askSeek(false));
+document.getElementById("seek-yes").addEventListener("click", () => { askSeek(false); seekOn = true; applySeek(); });
+document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
+  if (!seekOn || !wSel || !wData || lost !== null) return;
+  ev.preventDefault();
+  const r = ev.currentTarget.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width));
+  const t = frac * (wData.end - wData.start) / (wSel.rate || 1);
+  // show the jump at once; the next poll confirms it
+  wSel = Object.assign({}, wSel, {elapsed: t, wait: null}); wRecvAt = performance.now();
+  post("/seek/" + encodeURIComponent(wSel.id) + "?t=" + t.toFixed(3), "Seek");
+});
+
+// ---------------------------------------------------------------- view settings (kept in the browser)
+// sun and moon, divided by a diagonal line
+document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
+let waveColors = {};                  // the canvas cannot use CSS variables itself
+const view = Object.assign({notes: true, wave: true, scale: 1, theme: null},
+                           JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
+const MAX_WIDTH = 1000, WIDE = 900;
+const systemLight = matchMedia("(prefers-color-scheme: light)");
+// theme: "light"/"dark" once chosen here, null = same as the system (also when that changes)
+function isLight() { return view.theme ? view.theme === "light" : systemLight.matches; }
+systemLight.addEventListener("change", () => applyView());
+function applyView() {
+  const app = document.getElementById("app");
+  app.style.zoom = view.scale;
+  app.style.setProperty("--zoom", view.scale);        // vw units ignore the zoom
+  app.style.maxWidth = (MAX_WIDTH / view.scale) + "px";      // keep filling the screen width
+  document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
+  document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
+  document.getElementById("t-notes").classList.toggle("on", view.notes);
+  document.getElementById("t-wave").classList.toggle("on", view.wave);
+  document.getElementById("t-scale").textContent = Math.round(view.scale * 100) + "%";
+  document.documentElement.classList.toggle("light", isLight());
+  document.getElementById("t-theme").title = "Switch to " + (isLight() ? "dark" : "light") + " mode";
+  const css = getComputedStyle(document.documentElement);
+  for (const k of ["line", "rest", "played", "pos"]) waveColors[k] = css.getPropertyValue("--wave-" + k).trim();
+  localStorage.setItem("qlabRemoteView", JSON.stringify(view));
+  applyWidth();
+}
+function applyWidth() {
+  const width = Math.min(document.documentElement.clientWidth, MAX_WIDTH) / view.scale;
+  if (narrow !== width < 560 || wide !== width >= WIDE) rowsKey = null;
+  narrow = width < 560; wide = width >= WIDE;
+  document.getElementById("list").classList.toggle("wide", wide);
+  document.getElementById("list").classList.toggle("narrow", narrow);
+  document.getElementById("app").classList.toggle("small", narrow);
+}
+window.addEventListener("resize", applyWidth);
+function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
+onTap("t-notes", () => { view.notes = !view.notes; applyView(); });
+onTap("t-wave", () => { view.wave = !view.wave; applyView(); });
+onTap("t-theme", () => {
+  const next = isLight() ? "dark" : "light";
+  view.theme = next === (systemLight.matches ? "light" : "dark") ? null : next;
+  applyView();
+});
+onTap("t-smaller", () => { view.scale = Math.max(0.5, Math.round((view.scale - 0.1) * 10) / 10); applyView(); });
+onTap("t-bigger", () => { view.scale = Math.min(1.5, Math.round((view.scale + 0.1) * 10) / 10); applyView(); });
+applyView();
+requestAnimationFrame(frame);
+
+async function poll() {
+  const asked = ws;
+  const abort = new AbortController();               // without Wi-Fi a request can hang for a minute
+  const timer = setTimeout(() => abort.abort(), 2500);
+  let st = null;
+  try {
+    const res = await fetch(api("/state"), {cache: "no-store", signal: abort.signal});
+    st = await res.json();
+    serverNow = st.now; serverNowAt = performance.now();
+  } catch (e) {}
+  clearTimeout(timer);
+  setTimeout(poll, 200);
+  if (!st) {
+    setLost("No connection to the Mac");
+    panicking = false; showPanic();
+  } else if (asked === ws) {          // else: the user switched in the meantime
+    if (!wsFixed && st.closed && st.workspaces.length) ws = "";      // remembered one is not open: ask again
+    else {
+      if (!wsFixed && st.workspaceId && st.connected) setWorkspace(st.workspaceId);
+      // count from when QLab was asked, not from when the answer got here
+      render(st, performance.now() - (st.age || 0) * 1000);
+    }
+  }
+}
+poll();
+
+// click / tap on a row selects that cue in QLab
+// select a cue in QLab; shown at once, QLab's own selection takes over after a moment
+function selectCue(id) {
+  if (readOnly) { toast("Selection not sent: view only"); return; }
+  pendingSel = id; pendingAt = Date.now(); rowsKey = null;
+  for (const o of document.querySelectorAll("#rows .row")) {
+    o.classList.toggle("selected", o.dataset.id === id);
+    o.classList.remove("selected-inside");
+  }
+  post("/select/" + encodeURIComponent(id), "Selection");
+  if (rowById.has(id)) updateWave(rowById.get(id));   // waveform at once
+}
+// Selecting moves QLab's playhead, so a finger only counts when it taps: not when it scrolls, and
+// not when it stops a list that is still moving. The mouse acts at once.
+let scrolledAt = 0;
+document.addEventListener("scroll", () => { scrolledAt = Date.now(); press = null; }, true);
+function tapRow(id, fold) { if (fold) toggleFold(id); else selectCue(id); }
+document.getElementById("rows").addEventListener("pointerdown", ev => {
+  const t = ev.target.nodeType === 1 ? ev.target : ev.target.parentElement;
+  const r = t && t.closest(".row");
+  press = null;
+  if (!r || !r.dataset.id || !ev.isPrimary) return;
+  const id = r.dataset.id, fold = !!t.closest(".c-fold");
+  if (ev.pointerType === "mouse") { ev.preventDefault(); if (ev.button === 0) tapRow(id, fold); return; }
+  if (Date.now() - scrolledAt < 150) return;
+  press = {id, fold, pointer: ev.pointerId, x: ev.clientX, y: ev.clientY, at: Date.now()};
+});
+document.addEventListener("pointerup", ev => {
+  const p = press;
+  if (!p || ev.pointerId !== p.pointer) return;
+  press = null;
+  if (Math.hypot(ev.clientX - p.x, ev.clientY - p.y) < 10) tapRow(p.id, p.fold);
+});
+document.addEventListener("pointercancel", () => { press = null; });
+
+function fire(id) {
+  const label = {go: "GO", stop: "STOP", panic: "PANIC", prev: "Previous", next: "Next"}[id];
+  post("/cmd/" + id + "?list=" + encodeURIComponent(listId || ""), label).then(ok => {
+    if (id === "panic" && ok) { panicSentAt = performance.now(); showPanic(); setTimeout(showPanic, 750); }
+  });
+}
+for (const id of ["go", "stop", "panic", "prev", "next"]) {
+  const b = document.getElementById(id);
+  b.addEventListener("pointerdown", ev => {
+    ev.preventDefault();
+    b.classList.add("down");
+    fire(id);
+  });
+  for (const t of ["pointerup", "pointerleave", "pointercancel"])
+    b.addEventListener(t, () => b.classList.remove("down"));
+}
+
+// ---------------------------------------------------------------- keyboard
+// Space = GO, Esc = PANIC, Up/Down = selection. Holding a key does not repeat GO/PANIC.
+function flash(id) {
+  const b = document.getElementById(id);
+  b.classList.add("down"); setTimeout(() => b.classList.remove("down"), 120);
+}
+function moveSelection(step) {
+  if (!rowOrder.length || lost !== null) return;
+  const cur = Date.now() - pendingAt < 600 ? pendingSel : qlabSel[0];
+  const group = hiddenIn.get(cur);    // selection inside a folded group: continue from the group's row
+  if (group && step < 0) { selectCue(group); return; }
+  let i = rowOrder.indexOf(group || cur);
+  if (group && i === rowOrder.length - 1) return;
+  i = i < 0 ? (step > 0 ? 0 : rowOrder.length - 1) : Math.max(0, Math.min(rowOrder.length - 1, i + step));
+  selectCue(rowOrder[i]);
+  const r = document.querySelector('#rows .row[data-id="' + CSS.escape(rowOrder[i]) + '"]');
+  if (r) r.scrollIntoView({block: "nearest"});
+}
+document.addEventListener("keydown", ev => {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey) return;      // leave browser shortcuts alone
+  const open = menus.find(m => m.isOpen());
+  if (open) {                          // keys only close the menu: Esc must not be a PANIC here
+    ev.preventDefault(); open.show(false);
+  } else if (seekAsked() && ev.key === "Escape") {     // closes the question, no PANIC; GO keeps working
+    ev.preventDefault(); if (!ev.repeat) askSeek(false);
+  } else if (ev.code === "Space" || ev.key === " ") {
+    ev.preventDefault();
+    if (!ev.repeat) { flash("go"); fire("go"); }
+  } else if (ev.key === "Escape") {
+    ev.preventDefault();
+    if (!ev.repeat) { flash("panic"); fire("panic"); }
+  } else if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
+    ev.preventDefault();
+    moveSelection(ev.key === "ArrowUp" ? -1 : 1);
+  }
+});
+</script>
+</body></html>
+"""
+
+
+# ---------------------------------------------------------------- HTTP
+
+def seek(qlab, cid, t):
+    """Jump cue <cid> to t seconds of its audio or video.
+
+    loadActionAt instead of loadAt, because loadAt counts the pre-wait as part of the time.
+
+    Found by testing QLab 5.4: loadAt is ignored on a running cue, and also when it arrives
+    less than ~20 ms after a pause; an identical message sent twice in a row gets no second
+    reply. So: pause -> wait until paused + 30 ms -> loadAt -> check (alternating queries)
+    until the time arrived, retry once -> resume. Gap ~50 ms. A cue that was running is
+    always resumed, even if QLab does not confirm a step."""
+    def get(field):
+        return (qlab.request(f"/cue_id/{cid}/{field}") or {}).get("data")
+
+    if not (get("isRunning") is True and get("isPaused") is not True):
+        qlab.send(f"/cue_id/{cid}/loadActionAt", t)         # stopped/paused: just load at that time
+        return
+    qlab.send(f"/cue_id/{cid}/pause")
+    try:
+        deadline = time.monotonic() + 0.5
+        while get("isPaused") is not True and time.monotonic() < deadline:
+            get("isRunning")                            # alternate so no query repeats
+        time.sleep(0.03)
+        for _ in range(2):
+            qlab.send(f"/cue_id/{cid}/loadActionAt", t)
+            deadline = time.monotonic() + 0.25
+            while time.monotonic() < deadline:
+                e = get("actionElapsed")
+                if e is not None and abs(e - t) < 0.25:
+                    return
+                get("isPaused")                         # alternate so no query repeats
+    finally:
+        qlab.send(f"/cue_id/{cid}/resume")
+
+
+def make_handler(hub, waveforms):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):   # keep the console quiet
+            pass
+
+        def _send(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _parse(self):
+            """(path, last part of the path, query parameters)"""
+            url = urlsplit(self.path)
+            query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            return url.path, url.path.rsplit("/", 1)[-1], query
+
+        def do_GET(self):
+            path, name, query = self._parse()
+            if path in ("/", "/index.html"):
+                self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            elif path == "/state":
+                state = dict(hub.state(query.get("ws")), now=time.monotonic())
+                self._send(200, json.dumps(state).encode("utf-8"), "application/json")
+            elif path.startswith("/waveform/"):
+                w = hub.get(query.get("ws"))
+                media = w.poller.media_of(name) if w and CUE_ID_RE.fullmatch(name) else None
+                if not media or not media["file"]:      # only files QLab named for a selected cue
+                    self._send(404, b"no media")
+                    return
+                body = json.dumps(waveforms.get(media)).encode("utf-8")
+                self._send(200, body, "application/json")
+            else:
+                self._send(404, b"not found")
+
+        def do_POST(self):
+            path, name, query = self._parse()
+            action = path[:-len(name)] if name else path
+            if action not in ("/seek/", "/select/", "/cmd/", "/list/") or (action == "/cmd/" and name not in COMMANDS):
+                self._send(404, b"not found")
+                return
+            if action != "/cmd/" and not CUE_ID_RE.fullmatch(name):
+                self._send(400, b"bad cue id")
+                return
+            # "at": when the button was pressed, on this server's clock (from "now" in /state).
+            # After a Wi-Fi gap old requests arrive all at once; they must not be carried out.
+            try:
+                deadline = float(query["at"]) + COMMAND_EXPIRES
+            except (KeyError, ValueError):
+                self._send(400, b"no time given, reload the page")
+                return
+            if not 0 < deadline - time.monotonic() < 2 * COMMAND_EXPIRES:
+                self._send(503, b"it took too long to arrive")
+                return
+            w = hub.get(query.get("ws"))
+            if w is None:
+                self._send(409, b"workspace not open")
+                return
+            t = query.get("t", "")
+            if action == "/seek/" and not (re.fullmatch(r"[0-9]+(\.[0-9]+)?", t) and w.poller.media_of(name)):
+                self._send(400, b"bad seek")
+                return
+            try:
+                w.qlab.check_ready(deadline)
+                if not w.qlab.can_control:
+                    self._send(403, b"QLab only allows viewing")
+                    return
+                if name in ("go", "prev", "next"):
+                    # these act on QLab's current list: make sure it is the one the page shows
+                    current = (w.qlab.request("/currentCueListID", 0.25) or {}).get("data")
+                    if current is None or time.monotonic() > deadline:
+                        raise NotSent("QLab is not answering")
+                    if query.get("list") != current:
+                        self._send(409, b"the cue list was just changed in QLab")
+                        return
+                if action == "/seek/":
+                    seek(w.qlab, name, float(t))
+                elif action == "/select/":
+                    w.qlab.send("/select_id/" + name)
+                elif action == "/list/":
+                    w.qlab.send("/currentCueListID/" + name)
+                else:
+                    w.qlab.send(COMMANDS[name])
+                self._send(204)
+            except NotSent:
+                self._send(503, b"QLab is not answering")
+            except PasscodeError as e:
+                self._send(403, str(e).encode("utf-8"))
+            except (OSError, ConnectionError, ValueError):
+                self._send(502, b"QLab not reachable")
+
+    return Handler
+
+
+def port_taken(host, port):
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def lan_address():
+    """This machine's address on the local network, or None. Nothing is sent: connecting a UDP
+    socket only makes the system choose the network interface."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def port_number(text):
+    if not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a port number (1 to 65535)")
+    return int(text)
+
+
+def qlab_problems(host, port, passcode):
+    """Look at QLab once after the start and return what would keep the remote from working.
+    Only reads."""
+    qlab = QLabConnection(host, port)
+    try:
+        for _ in range(3):
+            reply = qlab.request("/workspaces")
+            version = (qlab.request("/version") or {}).get("data")
+            if reply:
+                break
+    except (OSError, ValueError) as e:
+        return [connection_problem(e, host, port)]
+    finally:
+        qlab.close()
+    if not reply:
+        return [f"Something answers on {host}:{port}, but not like QLab. Is another program using this port?"]
+    problems = []
+    if version and not str(version).startswith("5"):
+        problems.append(f"This is QLab {version}. The remote is made for QLab 5.")
+    if not reply.get("data"):
+        problems.append("No workspace is open in QLab.")
+    for w in reply.get("data") or []:
+        name, conn = w.get("displayName") or "Untitled", QLabConnection(host, port, passcode, w["uniqueID"])
+        try:
+            answer = conn.request("/cue/playhead/uniqueID")
+            if answer and answer.get("status") == "denied":
+                problems.append(f"{name}: QLab denied access. Check the OSC access and passcode in QLab "
+                                "(Workspace Settings > Network).")
+            elif not conn.can_control:
+                problems.append(f"{name}: QLab only allows viewing. GO, STOP and PANIC will not work.")
+        except PasscodeError as e:
+            problems.append(f"{name}: {e}")
+        except (OSError, ValueError) as e:
+            problems.append(f"{name}: {connection_problem(e, host, port)}")
+        finally:
+            conn.close()
+    return problems
+
+
+def report_qlab(args):
+    problems = qlab_problems(args.qlab_host, args.qlab_port, args.passcode)
+    if problems:
+        print("\nThe remote is running, but there is a problem with QLab:\n  " + "\n  ".join(problems) +
+              "\nThe page connects by itself once QLab is ready. "
+              "Changed options need a restart.", file=sys.stderr, flush=True)
+
+
+def open_browser(url):
+    try:
+        opened = webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        opened = False
+    if not opened:
+        print(f"The browser could not be opened. Open {url} yourself.", file=sys.stderr, flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Web Remote for QLab (cue list, GO/PANIC, notes).")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="address the web page listens on (0.0.0.0 = whole network). Default 127.0.0.1")
+    ap.add_argument("--port", type=port_number, default=8080, help="web page port. Default 8080")
+    ap.add_argument("--qlab-host", default="127.0.0.1", help="QLab machine. Default 127.0.0.1")
+    ap.add_argument("--qlab-port", type=port_number, default=53000, help="QLab OSC port. Default 53000")
+    ap.add_argument("--passcode", default=None,
+                    help="QLab OSC passcode, if the workspace has one "
+                         "(Workspace Settings > Network). Default: none")
+    ap.add_argument("--no-browser", action="store_true", help="do not open the page in the browser")
+    args = ap.parse_args()
+
+    local = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    waveforms = Waveforms()
+    hub = Hub(args.qlab_host, args.qlab_port, args.passcode, waveforms)
+    try:
+        if port_taken(local, args.port):     # macOS would let two servers share the port
+            raise OSError(errno.EADDRINUSE, "in use")
+        server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, waveforms))
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
+                     f"Otherwise choose another one, e.g. --port {args.port + 1 if args.port < 65535 else 8080}")
+        if e.errno == errno.EACCES:
+            sys.exit(f"macOS does not allow port {args.port}. Choose one above 1023, e.g. --port 8080")
+        if e.errno == errno.EADDRNOTAVAIL or isinstance(e, socket.gaierror):
+            sys.exit(f"{args.host} is not an address of this machine. Use --host 0.0.0.0 for the whole "
+                     "network, or leave --host out. (The QLab machine is set with --qlab-host.)")
+        sys.exit(f"Cannot start on {args.host}:{args.port}: {e.strerror or e}")
+    hub.start()
+    url = f"http://{local}:{args.port}"
+    if len(sys.argv) == 1:                   # started without arguments: say what is possible
+        print(f"Web Remote for QLab is running: {url}\n"
+              f"To use it from other devices, stop it and start it with --host 0.0.0.0,\n"
+              f"then open http://{lan_address() or '<IP of this Mac>'}:{args.port} there.\n"
+              f"All options: --help. Stop with Ctrl+C.", flush=True)
+    if not args.no_browser:                  # the server is already listening, so the page will load
+        threading.Thread(target=open_browser, args=(url,), daemon=True).start()
+    threading.Thread(target=report_qlab, args=(args,), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
