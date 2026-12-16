@@ -43,6 +43,7 @@ import ctypes.util
 import errno
 import hmac
 import json
+import math
 import os
 import queue
 import struct
@@ -81,6 +82,7 @@ COMMANDS = {
     "panic": "/panic",
     "prev": "/playhead/previous",
     "next": "/playhead/next",
+    "preview": "/cue/selected/preview",
 }
 
 
@@ -92,11 +94,13 @@ def _osc_string(s):
 
 
 def build_msg(address, *args):
-    """OSC message with float and string arguments."""
+    """OSC message with int, float, and string arguments."""
     tags, data = ",", b""
     for a in args:
         if isinstance(a, str):
             tags, data = tags + "s", data + _osc_string(a)
+        elif isinstance(a, int) and not isinstance(a, bool):
+            tags, data = tags + "i", data + struct.pack(">i", a)
         else:
             tags, data = tags + "f", data + struct.pack(">f", a)
     return _osc_string(address) + _osc_string(tags) + data
@@ -308,7 +312,8 @@ def flatten(cues, out, parent=None):
 
 
 EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "",
-               "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False}
+               "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False, "showMode": False,
+               "minDb": -60.0, "maxDb": 12.0}
 
 
 def media_key(media):
@@ -332,7 +337,13 @@ class Poller(threading.Thread):
         self.media_lock = threading.Lock()
         self.loaded = {}     # uniqueID -> loaded_at() of the cues that are loaded at a time
         self.selected = []   # selected cues of the last sweep
+        self.dirty_static = set()
+        self.audio_range = None
         self.sweeps = 0
+
+    def invalidate_static(self, cid):
+        with self.state_lock:
+            self.dirty_static.add(cid)
 
     def data(self, address):
         reply = self.qlab.request(address)
@@ -359,11 +370,14 @@ class Poller(threading.Thread):
         active = None if active is None else {a.get("uniqueID") for a in active}
 
         rows = []
+        with self.state_lock:
+            dirty = self.dirty_static
+            self.dirty_static = set()
         read_at = time.monotonic()
         for i, c in enumerate(cues):
             cid = c["uniqueID"]
             # a tenth of the list per sweep, so no single sweep takes long
-            refresh = cid not in self.static or (i + self.sweeps) % STATIC_EVERY == 0
+            refresh = cid not in self.static or cid in dirty or (i + self.sweeps) % STATIC_EVERY == 0
             if refresh:
                 self.static[cid] = {
                     "name": self.data(f"/cue_id/{cid}/displayName") or c.get("listName") or "",
@@ -418,6 +432,14 @@ class Poller(threading.Thread):
         playhead_id = self.data("/cue/playhead/uniqueID")           # standby cue, by ID
         selected = [s.get("uniqueID") for s in (self.data("/selectedCues") or [])]
         self.selected = selected
+        show_mode = self.data("/showMode") is True
+        if self.audio_range is None or self.sweeps % STATIC_EVERY == 1:
+            lo = self.data("/settings/audio/minVolume")
+            hi = self.data("/settings/audio/maxVolume")
+            self.audio_range = (
+                float(lo) if isinstance(lo, (int, float)) else (self.audio_range[0] if self.audio_range else -60.0),
+                float(hi) if isinstance(hi, (int, float)) else (self.audio_range[1] if self.audio_range else 12.0),
+            )
         notes = self.data("/cue/selected/notes") or ""
         sel = self.selected_info(selected[0], rows, self.sweeps % STATIC_EVERY == 1) if selected else None
         with self.state_lock:
@@ -427,7 +449,9 @@ class Poller(threading.Thread):
                                                                     flatten(l.get("cues") or [], []))}
                                     for l in lists],
                           "listId": shown["uniqueID"] if shown else None,
-                          "readOnly": not self.qlab.can_control, "connected": True, "loading": False, "error": "",
+                          "readOnly": not self.qlab.can_control, "showMode": show_mode,
+                          "minDb": self.audio_range[0], "maxDb": self.audio_range[1],
+                          "connected": True, "loading": False, "error": "",
                           "playheadId": playhead_id, "selectedIds": selected, "notes": notes,
                           "rows": rows, "sel": sel}
 
@@ -481,9 +505,9 @@ class Poller(threading.Thread):
     def selected_info(self, cid, rows, do_static):
         """Everything the waveform panel needs about the (first) selected cue."""
         row = next((r for r in rows if r["id"] == cid), None)
+        ctype = row["type"] if row else (self.data(f"/cue_id/{cid}/type") or "")
         media = self.media_of(cid)
         if media is None or (do_static and row is None):
-            ctype = row["type"] if row else (self.data(f"/cue_id/{cid}/type") or "")
             media = self.fetch_media(cid, ctype)
         if row is None:     # selected cue outside the shown rows: ask for its live state
             running = self.data(f"/cue_id/{cid}/isRunning") is True
@@ -496,11 +520,31 @@ class Poller(threading.Thread):
         elapsed = row["elapsed"]
         if media["file"] and not (row["running"] or row["paused"]):
             elapsed = self.data(f"/cue_id/{cid}/actionElapsed") or 0   # e.g. loaded at a time (Seek)
-        return {"id": cid, "number": row["number"], "name": row["name"],
+        levels = None
+        if ctype in ("Audio", "Video"):
+            addr = f"/cue_id/{cid}/sliderLevels/live" if (row["running"] or row["paused"]) else f"/cue_id/{cid}/sliderLevels"
+            raw_levels = self.data(addr)
+            if raw_levels is None and addr.endswith("/live"):
+                raw_levels = self.data(f"/cue_id/{cid}/sliderLevels")
+            if isinstance(raw_levels, list) and raw_levels:
+                levels = [float(v) if isinstance(v, (int, float)) else None for v in raw_levels]
+        video = None
+        if ctype in ("Video", "Camera", "Text"):
+            opacity = self.data(f"/cue_id/{cid}/opacity")
+            if opacity is not None:
+                video = {
+                    "opacity": float(opacity),
+                    "tx": float(self.data(f"/cue_id/{cid}/translation/x") or 0),
+                    "ty": float(self.data(f"/cue_id/{cid}/translation/y") or 0),
+                    "sx": float(self.data(f"/cue_id/{cid}/scale/x") or 1),
+                    "sy": float(self.data(f"/cue_id/{cid}/scale/y") or 1),
+                }
+        return {"id": cid, "type": ctype, "number": row["number"], "name": row["name"],
                 "duration": row["duration"], "running": row["running"] and not row.get("wait"),
                 "paused": row["paused"], "elapsed": elapsed, "hasMedia": bool(media["file"]),
                 "mediaKey": media_key(media),
-                "start": media["start"], "end": media["end"], "rate": media["rate"]}
+                "start": media["start"], "end": media["end"], "rate": media["rate"],
+                "levels": levels, "video": video}
 
     def media_of(self, cid):
         with self.media_lock:
@@ -887,7 +931,18 @@ PAGE = r"""<!DOCTYPE html>
   .menu div.current.active::after { color:#fff; }
   .menu-title { flex:none; color:var(--header); }
   .menu-box.empty .menu-label { visibility:hidden; }      /* nothing known yet: keep the space */
-  #ws-menu { margin-bottom:10px; font-size:20px; font-weight:600; }      /* the page's heading */
+  .top-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  #ws-menu { flex:1; min-width:180px; font-size:20px; font-weight:600; }      /* the page's heading */
+  .net-bar { display:flex; align-items:center; gap:0; font-size:13px; color:var(--header); background:var(--raised);
+             border:1px solid var(--line); border-radius:6px; padding:5px 10px; white-space:nowrap;
+             font-variant-numeric:tabular-nums; }
+  .net-host { user-select:text; -webkit-user-select:text; }
+  .net-port { color:var(--text); font-weight:600; cursor:pointer; border-bottom:1px dashed var(--edge); padding:0 2px; }
+  .net-port:hover { color:#fff; border-bottom-color:var(--select); }
+  .net-port-edit { width:6ch; height:22px; border:1px solid var(--select); border-radius:3px; background:var(--bg);
+                   color:var(--text); font:inherit; font-weight:600; padding:0 4px; outline:none;
+                   font-variant-numeric:tabular-nums; }
+  .net-note { color:var(--dim); margin-left:6px; font-size:12px; }
   #ws-menu .menu-title { font-weight:400; }
   #ws-menu .menu { font-size:16px; font-weight:400; }
   .small .menu-title { display:none; }
@@ -900,7 +955,7 @@ PAGE = r"""<!DOCTYPE html>
   /* connection lost: the last known state stays visible, but grey and frozen, under a message */
   #list-box { position:relative; }
   .lost #list-box { min-height:190px; }
-  .lost #list, .lost #notes-panel, .lost #wave-panel { filter:grayscale(1); opacity:.3; }
+  .lost #list, .lost #notes-panel, .lost #wave-panel, .lost #levels-panel, .lost #video-panel { filter:grayscale(1); opacity:.3; }
   .lost .icon { animation-play-state:paused !important; }
   #lost { display:none; position:absolute; inset:0; z-index:5; align-items:center; justify-content:center; }
   .lost #lost { display:flex; }
@@ -930,16 +985,16 @@ PAGE = r"""<!DOCTYPE html>
   .w-col { display:none !important; }
   .list.wide .w-col { display:flex !important; }
   .list.wide .cols { grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--w) var(--dur) var(--w) 38px; }
-  .list.long { max-height:630px; overflow-y:auto; }      /* header + 20 rows, then scroll */
+  .list.long { max-height:min(380px, 46vh); overflow-y:auto; }      /* header + ~14 rows (or 46vh), then scroll */
   .cols { display:grid; align-items:center;
           grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--dur) 38px; }
-  .head { position:sticky; top:0; z-index:2; height:28px; background:var(--head); border-bottom:1px solid var(--line); color:var(--header);
+  .head { position:sticky; top:0; z-index:2; height:25px; background:var(--head); border-bottom:1px solid var(--line); color:var(--header);
           font-size:14px; }   /* same font size as the rows, so the ch-based columns line up */
   .head > div { font-size:13px; padding:0 6px; border-left:1px solid var(--line); height:100%; display:flex; align-items:center; }
   .head > div:nth-child(-n+3) { border-left:none; }
   .head .c-num { justify-content:center; }
   .head .c-dur { justify-content:flex-end; }
-  .row { scroll-margin:58px 0 30px; height:30px; font-size:14px; position:relative; cursor:pointer; user-select:none;
+  .row { scroll-margin:50px 0 24px; height:24px; font-size:14px; position:relative; cursor:pointer; user-select:none;
          -webkit-user-select:none; touch-action:manipulation; }
   .row { background:var(--row-b); }
   .row.odd { background:var(--row-a); }
@@ -947,13 +1002,13 @@ PAGE = r"""<!DOCTYPE html>
   .row.disarmed { color:var(--dim); }
   .row > div { overflow:hidden; white-space:nowrap; }
   .c-mark { height:100%; position:relative; }
-  .row.playhead .c-mark::before { content:""; position:absolute; left:0; top:4px; bottom:4px;
-           border-left:10px solid var(--mark); border-top:11px solid transparent; border-bottom:11px solid transparent; }
+  .row.playhead .c-mark::before { content:""; position:absolute; left:0; top:3px; bottom:3px;
+           border-left:9px solid var(--mark); border-top:9px solid transparent; border-bottom:9px solid transparent; }
   .c-status, .c-type { display:flex; align-items:center; justify-content:center; }
   .c-num { text-align:center; text-overflow:ellipsis; font-variant-numeric:tabular-nums; padding:0 4px; }
   .c-name, .head > .c-name { padding:0 calc(8px + 4px * var(--i, 0)) 0 36px;
            text-overflow:ellipsis; }   /* left: room for the fold arrow, right: for the group frames */
-  .c-dur { position:relative; height:24px; margin-right:6px; display:flex; align-items:center;
+  .c-dur { position:relative; height:20px; margin-right:6px; display:flex; align-items:center;
            justify-content:flex-end; padding-right:8px; font-size:13px; font-variant-numeric:tabular-nums;
            border:1px solid transparent; border-radius:3px; }
   .c-dur .bar { position:absolute; left:0; top:0; bottom:0; width:0; background:var(--bar); }
@@ -969,6 +1024,10 @@ PAGE = r"""<!DOCTYPE html>
   .head .c-auto { padding:0; }
   .c-auto svg { position:relative; }
   .c-auto .bar { position:absolute; left:0; top:3px; bottom:3px; width:0; background:var(--wait-bar); border-radius:3px; }
+  .inline-edit { width:100%; height:19px; box-sizing:border-box; border:1px solid var(--select); border-radius:3px;
+                 background:var(--bg); color:var(--text); font:inherit; padding:0 4px; outline:none; }
+  .c-num .inline-edit { text-align:center; }
+  .c-dur .inline-edit { text-align:right; font-variant-numeric:tabular-nums; }
   /* Groups: plain nested blocks around the rows, nothing is indented. The frame is drawn on top of
      the name column only and takes no space; each level (--i) is a little smaller than the one
      around it. The offsets repeat the widths in .cols, so the font size must be that of the rows. */
@@ -1012,10 +1071,42 @@ PAGE = r"""<!DOCTYPE html>
                   color:var(--header); border-bottom:1px solid var(--line); background:var(--raised);
                   text-transform:uppercase; letter-spacing:.6px; }
   #notes { padding:8px 10px; min-height:60px; max-height:456px; overflow-y:auto; font-size:14px;   /* 20 lines */
-           line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; }
+           line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; cursor:text; }
+  .notes-edit { width:100%; min-height:76px; box-sizing:border-box; border:1px solid var(--select); border-radius:4px;
+                background:var(--bg); color:var(--text); font:inherit; font-size:14px; line-height:22px;
+                padding:6px 8px; outline:none; resize:vertical; }
 
   /* waveform of the selected cue */
   .wave { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
+  /* audio levels & video geometry inspector (always visible when applicable) */
+  .insp { margin-top:12px; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
+  .insp .title { height:26px; padding:0 10px; display:flex; align-items:center; justify-content:space-between; font-size:12px;
+                 color:var(--header); border-bottom:1px solid var(--line); background:var(--raised);
+                 text-transform:uppercase; letter-spacing:.6px; }
+  .show-badge { color:var(--yellow); font-weight:600; font-size:11px; }
+  .lvl-tools { display:flex; align-items:center; gap:8px; }
+  .lvl-add { height:20px; border:1px solid var(--line); border-radius:4px; background:var(--bg); color:var(--text);
+             font:inherit; font-size:11px; text-transform:none; letter-spacing:0; padding:0 4px; cursor:pointer; }
+  .lvl-rm { border:none; background:none; color:var(--dim); font:inherit; font-size:13px; line-height:1; padding:0 2px;
+            cursor:pointer; margin-left:4px; }
+  .lvl-rm:hover { color:var(--text); }
+  .levels-grid { padding:10px; display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px 14px; }
+  .lvl-item { display:flex; flex-direction:column; gap:4px; }
+  .lvl-head { display:flex; justify-content:space-between; font-size:12px; color:var(--header); font-variant-numeric:tabular-nums; }
+  .lvl-head .lvl-val { color:var(--text); }
+  .lvl-item input[type=range], .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
+  .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
+  .vid-grid { padding:10px; display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px 14px; align-items:center; }
+  .vid-row { display:flex; flex-direction:column; gap:4px; }
+  .vid-row.wide { grid-column:1 / -1; }
+  .vid-head { display:flex; justify-content:space-between; font-size:12px; color:var(--header); font-variant-numeric:tabular-nums; }
+  .vid-head span:last-child { color:var(--text); }
+  .vid-num { width:100%; height:28px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
+             color:var(--text); font:inherit; font-size:13px; padding:0 6px; font-variant-numeric:tabular-nums; }
+  .vid-rot { display:flex; gap:6px; align-items:center; }
+  .vid-reset { height:28px; padding:0 10px; border:1px solid var(--line); border-radius:4px; background:var(--raised);
+               color:var(--text); font:inherit; font-size:12px; cursor:pointer; white-space:nowrap; }
+  .vid-reset:active { filter:brightness(var(--press)); }
   .wave .title { justify-content:space-between; gap:12px; }
   .wave .title > span:last-child { flex:none; }          /* the name gives way, never the time */
   #wave-name { min-width:0; overflow:hidden; white-space:pre; text-overflow:ellipsis; text-transform:none;
@@ -1064,7 +1155,10 @@ PAGE = r"""<!DOCTYPE html>
               color:var(--header); font-size:18px; pointer-events:none; }
 </style></head>
 <body><div id="app">
+<div class="top-bar">
   <div id="ws-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Workspace:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div>
+  <div id="net-bar" class="net-bar hidden"><span id="net-host" class="net-host"></span>:<span id="net-port" class="net-port" title="Click to edit port"></span><span id="net-note" class="net-note hidden"></span></div>
+</div>
   <div class="buttons">
     <div class="btn" id="go">GO</div>
     <div class="btn" id="stop">STOP</div>
@@ -1088,12 +1182,21 @@ PAGE = r"""<!DOCTYPE html>
     <div class="title"><span id="wave-name">Waveform</span><span><span id="seek-badge">SEEK&nbsp;&nbsp;</span><span id="wave-time"></span></span></div>
     <div id="wave-box"><canvas id="wave-canvas"></canvas><div id="wave-msg"></div></div>
   </div>
+  <div class="insp hidden" id="levels-panel">
+    <div class="title"><span>Audio Levels</span><span class="lvl-tools"><span class="show-badge hidden" id="levels-lock">SHOW MODE</span><select class="lvl-add" id="lvl-add" title="Show more channels"></select></span></div>
+    <div class="levels-grid" id="levels-grid"></div>
+  </div>
+  <div class="insp hidden" id="video-panel">
+    <div class="title"><span>Video</span><span class="show-badge hidden" id="video-lock">SHOW MODE</span></div>
+    <div class="vid-grid" id="video-grid"></div>
+  </div>
   <div class="toolbar">
     <div id="seek-ask" class="hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
       selected cue to that position, even while it is playing.
       <div class="buttons-row"><div class="tbtn" id="seek-no">Cancel</div><div class="tbtn" id="seek-yes">Enable Seek</div></div></div>
     <div class="tbtn" id="t-notes">Notes</div>
     <div class="tbtn" id="t-wave">Waveform</div>
+    <div class="tbtn" id="t-levels">Levels</div>
     <div class="tbtn seek" id="t-seek">Seek</div>
     <div class="spacer"></div>
     <div class="tbtn" id="t-theme"></div>
@@ -1167,6 +1270,14 @@ function fmt(s) {
 }
 function fmtTotal(s) {
   return Math.floor(s / 3600) + ":" + two(Math.floor((s % 3600) / 60)) + ":" + two(Math.floor(s % 60));
+}
+function parseTime(s) {
+  const parts = s.trim().split(":");
+  if (!parts[0] && parts.length === 1) return null;
+  if (parts.length > 3 || parts.some(p => p === "" || isNaN(Number(p)))) return null;
+  const nums = parts.map(Number);
+  const val = nums.length === 1 ? nums[0] : nums.length === 2 ? nums[0] * 60 + nums[1] : nums[0] * 3600 + nums[1] * 60 + nums[2];
+  return Number.isFinite(val) && val >= 0 ? val : null;
 }
 // ---------------------------------------------------------------- sending
 let toastTimer = null;
@@ -1346,13 +1457,78 @@ function toggleFold(id) {
 // at = when this state arrived (running times are counted from there)
 // The PANIC button pulses while cues fade out, whoever pressed it, and briefly after every PANIC
 // sent from here (so there is feedback even if nothing was running).
+let showMode = false;
+let editing = null, editingNotes = false;
+function stopEdit(rerender) {
+  editing = null;
+  if (rerender) { rowsKey = null; if (lastState) render(lastState, stateAt); }
+}
 let panicking = false, panicSentAt = -1e9;
 function showPanic() {
   document.getElementById("panic").classList.toggle("active", panicking || performance.now() - panicSentAt < 700);
 }
+let netPort = null, portEditing = false;
+function renderNetBar(st) {
+  const bar = document.getElementById("net-bar");
+  if (!st.webHost || !st.webPort) { bar.classList.add("hidden"); return; }
+  bar.classList.remove("hidden");
+  netPort = st.webPort;
+  document.getElementById("net-host").textContent = "http://" + st.webHost;
+  if (!portEditing) document.getElementById("net-port").textContent = String(st.webPort);
+  const note = document.getElementById("net-note");
+  note.textContent = "(local only)";
+  note.classList.toggle("hidden", !!st.lanReachable);
+}
+document.getElementById("net-port").addEventListener("click", () => {
+  if (portEditing || netPort === null) return;
+  const span = document.getElementById("net-port");
+  portEditing = true;
+  const inp = el("input", "net-port-edit");
+  inp.type = "text"; inp.inputMode = "numeric"; inp.value = String(netPort);
+  span.replaceChildren(inp);
+  inp.focus(); inp.select();
+  let done = false;
+  async function finish(save) {
+    if (done) return;
+    done = true;
+    const raw = inp.value.trim();
+    const p = parseInt(raw, 10);
+    if (!save || String(p) === String(netPort) && /^\d+$/.test(raw)) {
+      portEditing = false; span.textContent = String(netPort); return;
+    }
+    if (!/^\d+$/.test(raw) || p < 1024 || p > 65535) {
+      toast("Port must be 1024\u201365535");
+      portEditing = false; span.textContent = String(netPort); return;
+    }
+    try {
+      const res = await fetch("/port/" + p, {method: "POST"});
+      if (!res.ok) {
+        toast(await res.text());
+        portEditing = false; span.textContent = String(netPort); return;
+      }
+      toast("Switching to port " + p + "\u2026");
+      setTimeout(() => {
+        window.location.href = location.protocol + "//" + location.hostname + ":" + p + location.pathname + location.search;
+      }, 150);
+    } catch {
+      toast("Could not change port");
+      portEditing = false; span.textContent = String(netPort);
+    }
+  }
+  inp.addEventListener("keydown", ev => {
+    if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); finish(true); }
+    else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(false); }
+  });
+  inp.addEventListener("blur", () => finish(true));
+});
 function render(st, at = performance.now()) {
   lastState = st;
   stateAt = at;
+  showMode = !!st.showMode;
+  if (typeof st.minDb === "number") minDb = st.minDb;
+  if (typeof st.maxDb === "number" && st.maxDb > minDb) maxDb = st.maxDb;
+  if (showMode && editing) stopEdit(false);
+  renderNetBar(st);
   setLost(st.connected ? null : st.error || "No connection to QLab", st.loading);
   renderMenus(st);
   panicking = st.connected && st.rows.some(c => c.panicking);
@@ -1379,7 +1555,7 @@ function render(st, at = performance.now()) {
   // under a finger: the browser would lose the tap.
   const key = JSON.stringify([st.rows.map(c => ({...c, elapsed: 0, wait: c.wait && {...c.wait, elapsed: 0}, post: c.post && {...c.post, elapsed: 0}})), [...sel], st.playheadId, st.connected, [...folded]]);
   const held = press && Date.now() - press.at < 3000;
-  if (key !== rowsKey && !held) { rowsKey = key; buildRows(st, sel, groups, inside); }
+  if (key !== rowsKey && !held && !editing) { rowsKey = key; buildRows(st, sel, groups, inside); }
   const now = new Map(st.rows.map(c => [c.id, c]));
   for (const l of liveRows) {
     const c = now.get(l.id), part = c && l.of ? c[l.of] : c, e = part && part.elapsed;
@@ -1388,10 +1564,11 @@ function render(st, at = performance.now()) {
   const focus = [...sel][0];
   if (!held && focus !== focusId) { focusId = focus; if (focus) scrollToCue(focus); }
   const notes = document.getElementById("notes");
-  if (notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; }
+  if (!editingNotes && notes.textContent !== (st.notes || "")) { notes.textContent = st.notes || ""; notes.scrollTop = 0; }
   rowById = new Map(st.rows.map(c => [c.id, c]));
   if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
   else updateWave(st.sel);
+  updateInspector(st.sel);
   wRecvAt = at;
   prefetchWaves();
 }
@@ -1432,9 +1609,9 @@ function buildRows(st, sel, groups, inside) {
     else if (hid.waiting)             { status.innerHTML = SVG.wait;   status.classList.add("st-wait"); }
     else if (c.broken || hid.broken)  { status.innerHTML = SVG.broken; status.classList.add("st-broken"); }
     const type = el("div", "c-type"); type.innerHTML = typeIcon(c.type); type.title = c.type;
-    const num = el("div", "c-num"); num.textContent = num.title = c.number;
-    const name = el("div", "c-name"); name.textContent = name.title = c.name || "";
-    const durEl = el("div", "c-dur"); const bar = el("div", "bar"); const txt = el("span");
+    const num = el("div", "c-num"); num.dataset.field = "number"; num.textContent = num.title = c.number;
+    const name = el("div", "c-name"); name.dataset.field = "name"; name.textContent = name.title = c.name || "";
+    const durEl = el("div", "c-dur"); durEl.dataset.field = "duration"; const bar = el("div", "bar"); const txt = el("span");
     durEl.append(bar, txt);
     const elapsed = typeof c.elapsed === "number" ? c.elapsed : 0;
     if (c.wait && !wide) {
@@ -1480,7 +1657,7 @@ function buildRows(st, sel, groups, inside) {
   if (!st.rows.length) { const e = el("div", "empty"); e.textContent = st.connected ? "No cues" : ""; frag.append(e); }
   document.getElementById("rows").replaceChildren(frag);
   const list = document.getElementById("list");
-  list.classList.toggle("long", shown > 20);
+  list.classList.toggle("long", shown > 14);
   list.classList.toggle("hours", st.rows.some(c => c.duration >= 6000));
   document.getElementById("total").textContent = "Total " + fmtTotal(total);
 }
@@ -1488,6 +1665,7 @@ function buildRows(st, sel, groups, inside) {
 // Pre-wait or post-wait of one cue: its length, or bar and countdown while it runs (c[of] has the progress)
 function waitCell(c, of, length, runs) {
   const cell = el("div", "c-dur w-col"), bar = el("div", "bar"), txt = el("span");
+  cell.dataset.field = of === "wait" ? "preWait" : "postWait";
   cell.append(bar, txt);
   if (runs) {
     cell.classList.add("wait");
@@ -1513,6 +1691,212 @@ function tickRows() {
   if (lost !== null) return;          // nobody knows how far the cues are: do not pretend
   const dt = (performance.now() - stateAt) / 1000;
   for (const l of liveRows) if (l.moving) showRowTime(l, l.elapsed + dt);
+}
+
+// ---------------------------------------------------------------- inspector (levels + video)
+let inspCueId = null, inspLevelCount = 0, inspHasVideo = false, inspBusy = null, inspSendAt = 0;
+let minDb = -60, maxDb = 12;
+let extraCh = new Set();
+try { extraCh = new Set(JSON.parse(localStorage.getItem("qlab_extra_channels") || "[]").filter(n => Number.isInteger(n) && n >= 3)); } catch {}
+function saveExtraCh() { try { localStorage.setItem("qlab_extra_channels", JSON.stringify([...extraCh].sort((a, b) => a - b))); } catch {} }
+function visibleChannels(total) {
+  const chs = [];
+  for (let ch = 0; ch < Math.min(3, total); ch++) chs.push(ch);
+  for (const ch of [...extraCh].sort((a, b) => a - b)) if (ch < total) chs.push(ch);
+  return chs;
+}
+function fillLevelSelect(total) {
+  const sel = document.getElementById("lvl-add");
+  const frag = document.createDocumentFragment();
+  const def = el("option"); def.value = ""; def.textContent = "+ Ch\u2026"; frag.append(def);
+  for (let ch = 3; ch < total; ch++) {
+    if (extraCh.has(ch)) continue;
+    const o = el("option"); o.value = String(ch); o.textContent = "Ch " + ch; frag.append(o);
+  }
+  if (total > 3 && extraCh.size < total - 3) {
+    const all = el("option"); all.value = "all"; all.textContent = "All (" + (total - 1) + " ch)"; frag.append(all);
+  }
+  if (extraCh.size > 0) {
+    const rst = el("option"); rst.value = "reset"; rst.textContent = "Reset (M + 1\u20132)"; frag.append(rst);
+  }
+  sel.replaceChildren(frag);
+  sel.classList.toggle("hidden", total <= 3);
+}
+document.getElementById("lvl-add").addEventListener("change", ev => {
+  const v = ev.target.value;
+  ev.target.value = "";
+  if (!v) return;
+  if (v === "reset") extraCh.clear();
+  else if (v === "all") { for (let ch = 3; ch < inspLevelCount; ch++) extraCh.add(ch); }
+  else extraCh.add(parseInt(v, 10));
+  saveExtraCh();
+  inspCueId = null;
+  updateInspector(lastState && lastState.sel);
+});
+function fmtDb(v) { return v === null || v <= minDb ? "-\u221e dB" : (v > 0 ? "+" : "") + v.toFixed(1) + " dB"; }
+function canEditShow() {
+  if (readOnly) { toast("Editing not available: view only"); return false; }
+  if (showMode) { toast("Editing disabled in Show Mode"); return false; }
+  return true;
+}
+function sendLevel(cid, ch, dbVal, force) {
+  const now = performance.now();
+  if (!force && now - inspSendAt < 60) return;
+  inspSendAt = now;
+  const db = dbVal <= minDb ? "-inf" : dbVal.toFixed(1);
+  post("/level/" + encodeURIComponent(cid) + "?ch=" + ch + "&db=" + encodeURIComponent(db), "Level");
+}
+function sendVideo(cid, prop, val, force) {
+  const now = performance.now();
+  if (!force && now - inspSendAt < 60) return;
+  inspSendAt = now;
+  const q = prop === "resetRotation" ? "prop=resetRotation" : "prop=" + encodeURIComponent(prop) + "&value=" + encodeURIComponent(String(val));
+  post("/video/" + encodeURIComponent(cid) + "?" + q, "Video");
+}
+function updateInspector(sel) {
+  const lp = document.getElementById("levels-panel"), lg = document.getElementById("levels-grid");
+  const vp = document.getElementById("video-panel"), vg = document.getElementById("video-grid");
+  const locked = readOnly || showMode;
+  document.getElementById("levels-lock").classList.toggle("hidden", !showMode);
+  document.getElementById("video-lock").classList.toggle("hidden", !showMode);
+  const levels = sel && Array.isArray(sel.levels) && sel.levels.length ? sel.levels : null;
+  const video = sel && sel.video ? sel.video : null;
+  lp.classList.toggle("hidden", !levels || !view.levels);
+  vp.classList.toggle("hidden", !video);
+  const cid = sel ? sel.id : null;
+  const rebuild = cid !== inspCueId || (levels ? levels.length : 0) !== inspLevelCount || !!video !== inspHasVideo;
+  if (rebuild) {
+    inspCueId = cid; inspLevelCount = levels ? levels.length : 0; inspHasVideo = !!video; inspBusy = null;
+    if (levels) {
+      fillLevelSelect(levels.length);
+      const frag = document.createDocumentFragment();
+      for (const ch of visibleChannels(levels.length)) {
+        const v = levels[ch];
+        const item = el("div", "lvl-item");
+        const head = el("div", "lvl-head");
+        const lbl = el("span");
+        lbl.textContent = ch === 0 ? "Master" : ch === 1 ? "Ch 1 (L)" : ch === 2 ? "Ch 2 (R)" : "Ch " + ch;
+        if (ch >= 3) {
+          const rm = el("button", "lvl-rm"); rm.type = "button"; rm.textContent = "\u00d7"; rm.title = "Hide channel";
+          rm.addEventListener("click", () => { extraCh.delete(ch); saveExtraCh(); inspCueId = null; updateInspector(lastState && lastState.sel); });
+          lbl.append(rm);
+        }
+        const val = el("span", "lvl-val"); val.textContent = fmtDb(v);
+        head.append(lbl, val);
+        const rng = el("input");
+        rng.type = "range"; rng.min = String(minDb); rng.max = String(maxDb); rng.step = "0.5";
+        rng.value = v === null || v < minDb ? String(minDb) : String(Math.min(maxDb, v));
+        rng.dataset.insp = "lvl:" + ch;
+        rng.addEventListener("pointerdown", () => { inspBusy = rng.dataset.insp; });
+        rng.addEventListener("pointerup", () => { if (inspBusy === rng.dataset.insp) inspBusy = null; });
+        rng.addEventListener("pointercancel", () => { if (inspBusy === rng.dataset.insp) inspBusy = null; });
+        rng.addEventListener("blur", () => { if (inspBusy === rng.dataset.insp) inspBusy = null; });
+        rng.addEventListener("input", () => {
+          const n = parseFloat(rng.value);
+          val.textContent = fmtDb(n <= minDb ? null : n);
+          sendLevel(cid, ch, n, false);
+        });
+        rng.addEventListener("change", () => {
+          const n = parseFloat(rng.value);
+          val.textContent = fmtDb(n <= minDb ? null : n);
+          sendLevel(cid, ch, n, true);
+          inspBusy = null;
+        });
+        item.append(head, rng); frag.append(item);
+      }
+      lg.replaceChildren(frag);
+    } else lg.replaceChildren();
+    if (video) {
+      const frag = document.createDocumentFragment();
+      const opRow = el("div", "vid-row wide");
+      const opHead = el("div", "vid-head");
+      const opLbl = el("span"); opLbl.textContent = "Opacity";
+      const opVal = el("span"); opVal.textContent = Math.round(video.opacity * 100) + "%";
+      opHead.append(opLbl, opVal);
+      const opRng = el("input");
+      opRng.type = "range"; opRng.min = "0"; opRng.max = "100"; opRng.step = "1";
+      opRng.value = String(Math.round(video.opacity * 100));
+      opRng.dataset.insp = "vid:opacity";
+      opRng.addEventListener("pointerdown", () => { inspBusy = opRng.dataset.insp; });
+      opRng.addEventListener("pointerup", () => { if (inspBusy === opRng.dataset.insp) inspBusy = null; });
+      opRng.addEventListener("pointercancel", () => { if (inspBusy === opRng.dataset.insp) inspBusy = null; });
+      opRng.addEventListener("blur", () => { if (inspBusy === opRng.dataset.insp) inspBusy = null; });
+      opRng.addEventListener("input", () => {
+        const pct = parseFloat(opRng.value);
+        opVal.textContent = Math.round(pct) + "%";
+        sendVideo(cid, "opacity", (pct / 100).toFixed(3), false);
+      });
+      opRng.addEventListener("change", () => {
+        const pct = parseFloat(opRng.value);
+        opVal.textContent = Math.round(pct) + "%";
+        sendVideo(cid, "opacity", (pct / 100).toFixed(3), true);
+        inspBusy = null;
+      });
+      opRow.append(opHead, opRng); frag.append(opRow);
+      for (const [key, label, prop, step, min] of [
+        ["tx", "Translate X", "translation/x", "10", null],
+        ["ty", "Translate Y", "translation/y", "10", null],
+        ["sx", "Scale X", "scale/x", "0.05", "0"],
+        ["sy", "Scale Y", "scale/y", "0.05", "0"],
+      ]) {
+        const row = el("div", "vid-row");
+        const head = el("div", "vid-head");
+        const l = el("span"); l.textContent = label;
+        head.append(l, el("span"));
+        const inp = el("input", "vid-num");
+        inp.type = "number"; inp.step = step; if (min !== null) inp.min = min;
+        inp.value = String(Number(video[key].toFixed(2)));
+        inp.dataset.insp = "vid:" + key;
+        inp.addEventListener("change", () => {
+          const n = parseFloat(inp.value);
+          if (Number.isFinite(n)) sendVideo(cid, prop, n, true);
+        });
+        row.append(head, inp); frag.append(row);
+      }
+      const rotRow = el("div", "vid-row");
+      const rotHead = el("div", "vid-head");
+      const rl = el("span"); rl.textContent = "Rotate Z (deg)";
+      rotHead.append(rl, el("span"));
+      const rotBox = el("div", "vid-rot");
+      const rotInp = el("input", "vid-num");
+      rotInp.type = "number"; rotInp.step = "1"; rotInp.placeholder = "0";
+      rotInp.dataset.insp = "vid:rz";
+      rotInp.addEventListener("change", () => {
+        const n = parseFloat(rotInp.value);
+        if (Number.isFinite(n)) sendVideo(cid, "rotate/z", n, true);
+      });
+      const rst = el("button", "vid-reset"); rst.type = "button"; rst.textContent = "Reset";
+      rst.addEventListener("click", () => { rotInp.value = ""; sendVideo(cid, "resetRotation", 0, true); });
+      rotBox.append(rotInp, rst); rotRow.append(rotHead, rotBox); frag.append(rotRow);
+      vg.replaceChildren(frag);
+    } else vg.replaceChildren();
+  }
+  if (levels) {
+    for (const rng of lg.querySelectorAll("input[type=range]")) {
+      rng.disabled = locked;
+      rng.min = String(minDb); rng.max = String(maxDb);
+      if (inspBusy === rng.dataset.insp) continue;
+      const ch = parseInt(rng.dataset.insp.split(":")[1], 10);
+      const v = levels[ch];
+      rng.value = v === null || v < minDb ? String(minDb) : String(Math.min(maxDb, v));
+      rng.previousSibling.lastChild.textContent = fmtDb(v);
+    }
+  }
+  if (video) {
+    for (const inp of vg.querySelectorAll("input, button")) inp.disabled = locked;
+    for (const inp of vg.querySelectorAll("input[data-insp]")) {
+      const isRange = inp.type === "range";
+      if (inspBusy === inp.dataset.insp || (!isRange && document.activeElement === inp)) continue;
+      const k = inp.dataset.insp.split(":")[1];
+      if (k === "opacity") {
+        const pct = Math.round(video.opacity * 100);
+        inp.value = String(pct);
+        inp.previousSibling.lastChild.textContent = pct + "%";
+      } else if (k !== "rz") {
+        inp.value = String(Number(video[k].toFixed(2)));
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- waveform
@@ -1650,7 +2034,7 @@ document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
 // sun and moon, divided by a diagonal line
 document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
 let waveColors = {};                  // the canvas cannot use CSS variables itself
-const view = Object.assign({notes: true, wave: true, scale: 1, theme: null},
+const view = Object.assign({notes: false, wave: true, levels: true, scale: 1, theme: null},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
 const MAX_WIDTH = 1000, WIDE = 900;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
@@ -1666,6 +2050,8 @@ function applyView() {
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
+  document.getElementById("t-levels").classList.toggle("on", view.levels);
+  if (lastState) updateInspector(lastState.sel);
   document.getElementById("t-scale").textContent = Math.round(view.scale * 100) + "%";
   document.documentElement.classList.toggle("light", isLight());
   document.getElementById("t-theme").title = "Switch to " + (isLight() ? "dark" : "light") + " mode";
@@ -1686,6 +2072,34 @@ window.addEventListener("resize", applyWidth);
 function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
 onTap("t-notes", () => { view.notes = !view.notes; applyView(); });
 onTap("t-wave", () => { view.wave = !view.wave; applyView(); });
+onTap("t-levels", () => { view.levels = !view.levels; applyView(); });
+document.getElementById("notes").addEventListener("dblclick", () => {
+  if (editingNotes || lost !== null || !canEditShow()) return;
+  const cid = (lastState && lastState.sel && lastState.sel.id) || qlabSel[0];
+  if (!cid) { toast("No cue selected"); return; }
+  const box = document.getElementById("notes");
+  const initial = (lastState && lastState.notes) || "";
+  editingNotes = true;
+  const ta = el("textarea", "notes-edit");
+  ta.value = initial;
+  box.replaceChildren(ta);
+  ta.focus();
+  let done = false;
+  function finish(save) {
+    if (done) return;
+    done = true;
+    editingNotes = false;
+    const val = ta.value;
+    box.textContent = save ? val : initial;
+    if (!save || val === initial) return;
+    post("/edit/" + encodeURIComponent(cid) + "?field=notes&value=" + encodeURIComponent(val), "Notes");
+  }
+  ta.addEventListener("keydown", ev => {
+    if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); ev.stopPropagation(); finish(true); }
+    else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(false); }
+  });
+  ta.addEventListener("blur", () => finish(true));
+});
 onTap("t-theme", () => {
   const next = isLight() ? "dark" : "light";
   view.theme = next === (systemLight.matches ? "light" : "dark") ? null : next;
@@ -1745,6 +2159,7 @@ document.addEventListener("scroll", () => { scrolledAt = Date.now(); press = nul
 function tapRow(id, fold) { if (fold) toggleFold(id); else selectCue(id); }
 document.getElementById("rows").addEventListener("pointerdown", ev => {
   const t = ev.target.nodeType === 1 ? ev.target : ev.target.parentElement;
+  if (t && t.closest(".inline-edit")) return;
   const r = t && t.closest(".row");
   press = null;
   if (!r || !r.dataset.id || !ev.isPrimary) return;
@@ -1760,6 +2175,47 @@ document.addEventListener("pointerup", ev => {
   if (Math.hypot(ev.clientX - p.x, ev.clientY - p.y) < 10) tapRow(p.id, p.fold);
 });
 document.addEventListener("pointercancel", () => { press = null; });
+
+function startEdit(cell, cid, field) {
+  if (editing || lost !== null || !canEditShow()) return;
+  const c = rowById.get(cid);
+  if (!c) return;
+  const isTime = field === "duration" || field === "preWait" || field === "postWait";
+  const initial = isTime ? (typeof c[field] === "number" ? fmt(c[field]) : "") : (c[field] || "");
+  const inp = el("input", "inline-edit");
+  inp.type = "text";
+  inp.value = initial;
+  editing = {cid, field};
+  cell.replaceChildren(inp);
+  inp.focus();
+  inp.select();
+  let done = false;
+  function finish(save) {
+    if (done) return;
+    done = true;
+    if (!save || inp.value === initial) { stopEdit(true); return; }
+    let val = inp.value;
+    if (isTime) {
+      const parsed = parseTime(val);
+      if (parsed === null) { toast("Invalid time"); stopEdit(true); return; }
+      val = String(parsed);
+    }
+    stopEdit(true);
+    post("/edit/" + encodeURIComponent(cid) + "?field=" + encodeURIComponent(field) + "&value=" + encodeURIComponent(val), "Edit");
+  }
+  inp.addEventListener("keydown", ev => {
+    if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); finish(true); }
+    else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(false); }
+  });
+  inp.addEventListener("blur", () => finish(true));
+}
+document.getElementById("rows").addEventListener("dblclick", ev => {
+  const t = ev.target.nodeType === 1 ? ev.target : ev.target.parentElement;
+  const cell = t && t.closest("[data-field]"), r = t && t.closest(".row");
+  if (!cell || !r || !r.dataset.id || t.closest(".inline-edit") || t.closest(".c-fold")) return;
+  ev.preventDefault();
+  startEdit(cell, r.dataset.id, cell.dataset.field);
+});
 
 function fire(id) {
   const label = {go: "GO", stop: "STOP", panic: "PANIC", prev: "Previous", next: "Next"}[id];
@@ -1797,6 +2253,7 @@ function moveSelection(step) {
   if (r) r.scrollIntoView({block: "nearest"});
 }
 document.addEventListener("keydown", ev => {
+  if (ev.target && ev.target.closest("input, textarea")) return;
   if (ev.metaKey || ev.ctrlKey || ev.altKey) return;      // leave browser shortcuts alone
   if (loginShown()) return;            // typing the passcode: a space is not a GO
   const open = menus.find(m => m.isOpen());
@@ -1813,6 +2270,12 @@ document.addEventListener("keydown", ev => {
   } else if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
     ev.preventDefault();
     moveSelection(ev.key === "ArrowUp" ? -1 : 1);
+  } else if (ev.key === "v" || ev.key === "V") {
+    ev.preventDefault();
+    if (!ev.repeat) fire("preview");
+  } else if (ev.key === "c" || ev.key === "C") {
+    ev.preventDefault();
+    if (!ev.repeat && canEditShow()) fire("cycle_continue");
   }
 });
 </script>
@@ -1821,6 +2284,33 @@ document.addEventListener("keydown", ev => {
 
 
 # ---------------------------------------------------------------- HTTP
+
+EDIT_FIELDS = {"name", "number", "duration", "preWait", "postWait", "notes"}
+
+
+VIDEO_PROPS = {"opacity", "translation/x", "translation/y", "scale/x", "scale/y", "rotate/z", "resetRotation"}
+
+
+def edit_cue(qlab, poller, cid, field, value):
+    """Update a single editable cue field in QLab and mark it for immediate refresh."""
+    qlab.send(f"/cue_id/{cid}/{field}", value)
+    poller.invalidate_static(cid)
+
+
+def cycle_continue_mode(qlab, poller):
+    """Cycle the selected cue(s)' continueMode: 0 (none) -> 1 (auto-continue) -> 2 (auto-follow) -> 0."""
+    selected = (qlab.request("/selectedCues") or {}).get("data") or []
+    cids = [s.get("uniqueID") for s in selected if s.get("uniqueID")]
+    if not cids:
+        return
+    cur = (qlab.request(f"/cue_id/{cids[0]}/continueMode") or {}).get("data")
+    if cur is None:
+        raise NotSent("QLab is not answering")
+    nxt = (int(cur) + 1) % 3
+    for cid in cids:
+        qlab.send(f"/cue_id/{cid}/continueMode", nxt)
+        poller.invalidate_static(cid)
+
 
 def seek(qlab, cid, t):
     """Jump cue <cid> to t seconds of its audio or video.
@@ -1887,7 +2377,7 @@ class WebLogin:
             return 403, "Wrong passcode"
 
 
-def make_handler(hub, waveforms, login):
+def make_handler(hub, waveforms, login, mgr=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):   # keep the console quiet
             pass
@@ -1930,6 +2420,8 @@ def make_handler(hub, waveforms, login):
                 self._send(401, b"log in first")
             elif path == "/state":
                 state = dict(hub.state(query.get("ws")), now=time.monotonic())
+                if mgr:
+                    state.update(mgr.info())
                 self._send(200, json.dumps(state).encode("utf-8"), "application/json")
             elif path.startswith("/waveform/"):
                 w = hub.get(query.get("ws"))
@@ -1947,11 +2439,34 @@ def make_handler(hub, waveforms, login):
             if path == "/login":
                 self._login()
                 return
+            if path.startswith("/port/") and mgr:
+                if not login.allowed(self.headers.get("Cookie")):
+                    self._send(401, b"log in first")
+                    return
+                try:
+                    new_port = int(name)
+                except ValueError:
+                    self._send(400, b"bad port")
+                    return
+                if not 1024 <= new_port <= 65535:
+                    self._send(400, b"choose a port between 1024 and 65535")
+                    return
+                try:
+                    mgr.change_port(new_port)
+                except OSError as e:
+                    if e.errno == errno.EADDRINUSE:
+                        self._send(409, f"Port {new_port} is already in use".encode("utf-8"))
+                    else:
+                        self._send(400, (e.strerror or str(e)).encode("utf-8"))
+                    return
+                self._send(200, json.dumps({"port": new_port}).encode("utf-8"), "application/json")
+                return
             if not login.allowed(self.headers.get("Cookie")):
                 self._send(401, b"log in first")
                 return
             action = path[:-len(name)] if name else path
-            if action not in ("/seek/", "/select/", "/cmd/", "/list/") or (action == "/cmd/" and name not in COMMANDS):
+            if action not in ("/seek/", "/select/", "/cmd/", "/list/", "/edit/", "/level/", "/video/") or (
+                    action == "/cmd/" and name not in COMMANDS and name != "cycle_continue"):
                 self._send(404, b"not found")
                 return
             if action != "/cmd/" and not CUE_ID_RE.fullmatch(name):
@@ -1975,11 +2490,66 @@ def make_handler(hub, waveforms, login):
             if action == "/seek/" and not (re.fullmatch(r"[0-9]+(\.[0-9]+)?", t) and w.poller.media_of(name)):
                 self._send(400, b"bad seek")
                 return
+            edit_field = query.get("field", "")
+            edit_val = query.get("value", "")
+            if action == "/edit/":
+                if edit_field not in EDIT_FIELDS:
+                    self._send(400, b"bad edit")
+                    return
+                if edit_field in ("duration", "preWait", "postWait"):
+                    try:
+                        edit_val = float(edit_val)
+                    except ValueError:
+                        self._send(400, b"bad time")
+                        return
+                    if not (math.isfinite(edit_val) and edit_val >= 0):
+                        self._send(400, b"bad time")
+                        return
+            level_ch, level_db = None, None
+            if action == "/level/":
+                try:
+                    level_ch = int(query.get("ch", ""))
+                except ValueError:
+                    self._send(400, b"bad channel")
+                    return
+                if not 0 <= level_ch <= 128:
+                    self._send(400, b"bad channel")
+                    return
+                raw_db = query.get("db", "")
+                if raw_db == "-inf":
+                    level_db = "-inf"
+                else:
+                    try:
+                        level_db = float(raw_db)
+                    except ValueError:
+                        self._send(400, b"bad db")
+                        return
+                    if not math.isfinite(level_db):
+                        self._send(400, b"bad db")
+                        return
+            video_prop, video_val = query.get("prop", ""), None
+            if action == "/video/":
+                if video_prop not in VIDEO_PROPS:
+                    self._send(400, b"bad video prop")
+                    return
+                if video_prop != "resetRotation":
+                    try:
+                        video_val = float(query.get("value", ""))
+                    except ValueError:
+                        self._send(400, b"bad value")
+                        return
+                    if not math.isfinite(video_val):
+                        self._send(400, b"bad value")
+                        return
             try:
                 w.qlab.check_ready(deadline)
                 if not w.qlab.can_control:
                     self._send(403, b"QLab only allows viewing")
                     return
+                if action in ("/edit/", "/level/", "/video/") or (action == "/cmd/" and name == "cycle_continue"):
+                    if (w.qlab.request("/showMode") or {}).get("data") is True:
+                        self._send(403, b"QLab is in Show Mode")
+                        return
                 if name in ("go", "prev", "next"):
                     # these act on QLab's current list: make sure it is the one the page shows
                     current = (w.qlab.request("/currentCueListID", 0.25) or {}).get("data")
@@ -1994,6 +2564,22 @@ def make_handler(hub, waveforms, login):
                     w.qlab.send("/select_id/" + name)
                 elif action == "/list/":
                     w.qlab.send("/currentCueListID/" + name)
+                elif action == "/edit/":
+                    edit_cue(w.qlab, w.poller, name, edit_field, edit_val)
+                elif action == "/level/":
+                    w.qlab.send(f"/cue_id/{name}/sliderLevel/{level_ch}", level_db)
+                elif action == "/video/":
+                    if video_prop == "resetRotation":
+                        w.qlab.send(f"/cue_id/{name}/resetRotation")
+                    else:
+                        w.qlab.send(f"/cue_id/{name}/{video_prop}", video_val)
+                elif name == "cycle_continue":
+                    cycle_continue_mode(w.qlab, w.poller)
+                elif name == "go":
+                    audition = (w.qlab.request("/alwaysAudition", 0.25) or {}).get("data") is True
+                    if time.monotonic() > deadline:
+                        raise NotSent("QLab is not answering")
+                    w.qlab.send("/auditionGo" if audition else COMMANDS[name])
                 else:
                     w.qlab.send(COMMANDS[name])
                 self._send(204)
@@ -2094,6 +2680,53 @@ def open_browser(url):
         print(f"The browser could not be opened. Open {url} yourself.", file=sys.stderr, flush=True)
 
 
+class ServerManager:
+    """Manages the HTTP server and allows live port changes."""
+
+    def __init__(self, host, port, hub, waveforms, login):
+        self.host = host
+        self.local = "127.0.0.1" if host == "0.0.0.0" else host
+        self.port = port
+        self.hub = hub
+        self.waveforms = waveforms
+        self.login = login
+        self.lock = threading.Lock()
+        self.server = None
+        self._stop = False
+
+    def bind(self, port):
+        if port_taken(self.local, port):
+            raise OSError(errno.EADDRINUSE, "in use")
+        return ThreadingHTTPServer((self.host, port), make_handler(self.hub, self.waveforms, self.login, self))
+
+    def info(self):
+        with self.lock:
+            h = (lan_address() or "127.0.0.1") if self.host == "0.0.0.0" else self.host
+            return {"webHost": h, "webPort": self.port, "lanReachable": self.host == "0.0.0.0"}
+
+    def change_port(self, new_port):
+        with self.lock:
+            if new_port == self.port:
+                return
+            new_srv = self.bind(new_port)
+            old_srv = self.server
+            self.server = new_srv
+            self.port = new_port
+        threading.Thread(target=self._swap, args=(old_srv,), daemon=True).start()
+
+    def _swap(self, old_srv):
+        time.sleep(0.05)
+        if old_srv:
+            old_srv.shutdown()
+            old_srv.server_close()
+
+    def serve(self):
+        while not self._stop:
+            with self.lock:
+                srv = self.server
+            srv.serve_forever()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Web Remote for QLab (cue list, GO/PANIC, notes).")
     ap.add_argument("--host", default="127.0.0.1",
@@ -2112,10 +2745,10 @@ def main():
     local = "127.0.0.1" if args.host == "0.0.0.0" else args.host
     waveforms = Waveforms()
     hub = Hub(args.qlab_host, args.qlab_port, args.passcode, waveforms)
+    login = WebLogin(args.web_passcode, args.port)
+    mgr = ServerManager(args.host, args.port, hub, waveforms, login)
     try:
-        if port_taken(local, args.port):     # macOS would let two servers share the port
-            raise OSError(errno.EADDRINUSE, "in use")
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(hub, waveforms, WebLogin(args.web_passcode, args.port)))
+        mgr.server = mgr.bind(args.port)
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
@@ -2138,9 +2771,11 @@ def main():
         threading.Thread(target=open_browser, args=(url,), daemon=True).start()
     threading.Thread(target=report_qlab, args=(args,), daemon=True).start()
     try:
-        server.serve_forever()
+        mgr.serve()
     except KeyboardInterrupt:
-        pass
+        mgr._stop = True
+        if mgr.server:
+            mgr.server.shutdown()
 
 
 if __name__ == "__main__":
