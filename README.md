@@ -9,7 +9,7 @@ It shows the active cue list with running times, the selected cue's notes and
 its waveform, and has buttons for GO, STOP (selected cue), PANIC and
 previous/next.
 
-<img src="docs/screenshot-v2.jpg" alt="Cue list, scrollable notes, waveform, vertical audio levels, video controls, and network address/port" width="600">
+<img src="docs/screenshot-v2.jpg" alt="Cue list with full-row colors and flag icons, scrollable notes, waveform, vertical audio levels, video controls, Expand Cuelist, and network address/port with Quit" width="600">
 
 ## Requirements
 
@@ -51,8 +51,9 @@ so still use a network you trust.
 Other options: `--port` (web page port, default 8888), `--qlab-host` and
 `--qlab-port` (default 127.0.0.1 and 53000). Run with `--help` for details.
 
-If something is wrong at the start (port in use, QLab not open, wrong passcode
-and so on), the terminal says what it is.
+If the chosen port is already in use at startup, it automatically shifts up to the next available
+port. If something else is wrong (QLab not open, wrong passcode and so on), the terminal says
+what it is.
 
 ## Usage
 
@@ -61,6 +62,10 @@ and so on), the terminal says what it is.
   playing cue first. Select the next cue again before the next GO.
 - Tap the arrow next to a group's name to fold or unfold it. This does not change
   anything in QLab.
+- **Cue list view:** Colored cues highlight the entire row (all 20 QLab 5 cue colors), flagged
+  cues show an amber flag icon in the left gutter, and **Expand Cuelist** (top right of the list)
+  toggles between a compact scrollable list and the full cue list (autoscrolling the page as the
+  playhead moves).
 - If several workspaces or cue lists are open, choose one in the menus at the top.
   Choosing a cue list also switches it in QLab.
 - Seek: when switched on, tapping the waveform jumps the selected cue to that
@@ -84,8 +89,9 @@ and so on), the terminal says what it is.
     and **Crop** (Top/Bottom/Left/Right), each with `↺` reset buttons.
   - **Script & Network:** Edit and compile Script cues (locally via AppleScript), and edit Network
     cue **Patch** and **Custom Message**, with toolbar toggles for **Script** and **Network**.
-- **Network address & live port:** The top bar next to Workspace shows the URL for other
-  devices/browsers; click the port number to change it live.
+- **Network address, live port & Quit:** The top bar next to Workspace shows the URL for other
+  devices/browsers; click the port number to change it live, or click **Quit** (with confirmation)
+  to stop the server.
 - **Audition mode:** `GO` automatically uses QLab's Audition GO when **Always Audition** is enabled.
 
 If the connection is lost, the cue list turns grey. Cues may still be running in
