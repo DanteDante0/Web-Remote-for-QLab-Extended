@@ -1090,11 +1090,14 @@ PAGE = r"""<!DOCTYPE html>
   .lvl-rm { border:none; background:none; color:var(--dim); font:inherit; font-size:13px; line-height:1; padding:0 2px;
             cursor:pointer; margin-left:4px; }
   .lvl-rm:hover { color:var(--text); }
-  .levels-grid { padding:10px; display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px 14px; }
-  .lvl-item { display:flex; flex-direction:column; gap:4px; }
-  .lvl-head { display:flex; justify-content:space-between; font-size:12px; color:var(--header); font-variant-numeric:tabular-nums; }
-  .lvl-head .lvl-val { color:var(--text); }
-  .lvl-item input[type=range], .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
+  .levels-grid { padding:10px; display:flex; flex-wrap:wrap; gap:10px; }
+  .lvl-item { display:flex; flex-direction:column; align-items:center; gap:6px; min-width:74px; padding:8px 6px;
+              border:1px solid var(--line); border-radius:6px; background:var(--bg); }
+  .lvl-head { display:flex; justify-content:center; align-items:center; font-size:12px; color:var(--header); white-space:nowrap; }
+  .lvl-val { font-size:11px; color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .lvl-item input[type=range] { writing-mode:vertical-lr; direction:rtl; width:28px; height:130px; margin:2px 0;
+                               accent-color:var(--select); cursor:pointer; }
+  .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
   .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
   .vid-grid { padding:10px; display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px 14px; align-items:center; }
   .vid-row { display:flex; flex-direction:column; gap:4px; }
@@ -1782,7 +1785,7 @@ function updateInspector(sel) {
           lbl.append(rm);
         }
         const val = el("span", "lvl-val"); val.textContent = fmtDb(v);
-        head.append(lbl, val);
+        head.append(lbl);
         const rng = el("input");
         rng.type = "range"; rng.min = String(minDb); rng.max = String(maxDb); rng.step = "0.5";
         rng.value = v === null || v < minDb ? String(minDb) : String(Math.min(maxDb, v));
@@ -1802,7 +1805,7 @@ function updateInspector(sel) {
           sendLevel(cid, ch, n, true);
           inspBusy = null;
         });
-        item.append(head, rng); frag.append(item);
+        item.append(head, rng, val); frag.append(item);
       }
       lg.replaceChildren(frag);
     } else lg.replaceChildren();
@@ -1879,7 +1882,7 @@ function updateInspector(sel) {
       const ch = parseInt(rng.dataset.insp.split(":")[1], 10);
       const v = levels[ch];
       rng.value = v === null || v < minDb ? String(minDb) : String(Math.min(maxDb, v));
-      rng.previousSibling.lastChild.textContent = fmtDb(v);
+      rng.parentElement.querySelector(".lvl-val").textContent = fmtDb(v);
     }
   }
   if (video) {
