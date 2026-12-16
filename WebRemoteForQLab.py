@@ -1023,6 +1023,11 @@ PAGE = r"""<!DOCTYPE html>
   .list.wide .w-col { display:flex !important; }
   .list.wide .cols { grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--w) var(--dur) var(--w) 38px; }
   .list.long { max-height:min(380px, 46vh); overflow-y:auto; }      /* header + ~14 rows (or 46vh), then scroll */
+  .list.expanded { max-height:none; overflow-y:visible; }
+  .info-right { display:flex; align-items:center; justify-content:flex-end; gap:8px; min-width:0; }
+  .list-exp { height:24px; padding:0 8px; border-radius:5px; border:1px solid var(--line); background:var(--raised);
+              color:var(--header); font:inherit; font-size:12px; cursor:pointer; white-space:nowrap; }
+  .list-exp.on { background:var(--on); color:var(--on-text); border-color:var(--on-edge); }
   .cols { display:grid; align-items:center;
           grid-template-columns:14px 26px 26px calc(4ch + 26px) minmax(0,1fr) var(--dur) 38px; }
   .head { position:sticky; top:0; z-index:2; height:25px; background:var(--head); border-bottom:1px solid var(--line); color:var(--header);
@@ -1241,7 +1246,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="btn" id="next">&#9654;</div>
   </div>
   <div id="toast" class="hidden"></div>
-  <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div id="total"></div></div>
+  <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div class="info-right"><div id="total"></div><button type="button" class="list-exp" id="t-expand" title="Expand full cue list">Expand</button></div></div>
   <div id="readonly">View only: QLab does not allow this remote to control the show. Start it with another passcode.</div>
   <div id="list-box">
   <div class="list" id="list">
@@ -2358,7 +2363,7 @@ document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
 document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
 let waveColors = {};                  // the canvas cannot use CSS variables itself
 const PANEL_KEYS = ["notes", "wave", "levels", "video", "script", "network"];
-const view = Object.assign({notes: false, wave: true, levels: true, video: true, script: true, network: true, scale: 1, theme: null},
+const view = Object.assign({notes: false, wave: true, levels: true, video: true, script: true, network: true, expandList: false, scale: 1, theme: null},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
 const MAX_WIDTH = 1000, WIDE = 900;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
@@ -2372,6 +2377,10 @@ function applyView() {
   app.style.maxWidth = (MAX_WIDTH / view.scale) + "px";      // keep filling the screen width
   document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
+  document.getElementById("list").classList.toggle("expanded", !!view.expandList);
+  const expBtn = document.getElementById("t-expand");
+  expBtn.classList.toggle("on", !!view.expandList);
+  expBtn.textContent = view.expandList ? "Collapse" : "Expand";
   document.getElementById("t-all").classList.toggle("on", PANEL_KEYS.every(k => view[k]));
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
@@ -2398,6 +2407,7 @@ function applyWidth() {
 }
 window.addEventListener("resize", applyWidth);
 function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
+onTap("t-expand", () => { view.expandList = !view.expandList; applyView(); });
 onTap("t-all", () => { const next = !PANEL_KEYS.every(k => view[k]); for (const k of PANEL_KEYS) view[k] = next; applyView(); });
 onTap("t-notes", () => { view.notes = !view.notes; applyView(); });
 onTap("t-wave", () => { view.wave = !view.wave; applyView(); });
