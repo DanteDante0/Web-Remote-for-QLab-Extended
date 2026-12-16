@@ -3189,18 +3189,28 @@ def main():
     hub = Hub(args.qlab_host, args.qlab_port, args.passcode, waveforms)
     login = WebLogin(args.web_passcode, args.port)
     mgr = ServerManager(args.host, args.port, hub, waveforms, login)
-    try:
-        mgr.server = mgr.bind(args.port)
-    except OSError as e:
-        if e.errno == errno.EADDRINUSE:
-            sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
-                     f"Otherwise choose another one, e.g. --port {args.port + 1 if args.port < 65535 else 8888}")
-        if e.errno == errno.EACCES:
-            sys.exit(f"macOS does not allow port {args.port}. Choose one above 1023, e.g. --port 8888")
-        if e.errno == errno.EADDRNOTAVAIL or isinstance(e, socket.gaierror):
-            sys.exit(f"{args.host} is not an address of this machine. Use --host 0.0.0.0 for the whole "
-                     "network, or leave --host out. (The QLab machine is set with --qlab-host.)")
-        sys.exit(f"Cannot start on {args.host}:{args.port}: {e.strerror or e}")
+    orig_port = args.port
+    port = orig_port
+    while True:
+        try:
+            mgr.server = mgr.bind(port)
+            mgr.port = port
+            args.port = port
+            break
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE and port < min(65535, orig_port + 100):
+                port += 1
+                continue
+            if e.errno == errno.EADDRINUSE:
+                sys.exit(f"Ports {orig_port}\u2013{port} are all in use.")
+            if e.errno == errno.EACCES:
+                sys.exit(f"macOS does not allow port {port}. Choose one above 1023, e.g. --port 8888")
+            if e.errno == errno.EADDRNOTAVAIL or isinstance(e, socket.gaierror):
+                sys.exit(f"{args.host} is not an address of this machine. Use --host 0.0.0.0 for the whole "
+                         "network, or leave --host out. (The QLab machine is set with --qlab-host.)")
+            sys.exit(f"Cannot start on {args.host}:{port}: {e.strerror or e}")
+    if port != orig_port:
+        print(f"Port {orig_port} is in use; switched to port {port}.", flush=True)
     hub.start()
     url = f"http://{local}:{args.port}"
     if len(sys.argv) == 1:                   # started without arguments: say what is possible
