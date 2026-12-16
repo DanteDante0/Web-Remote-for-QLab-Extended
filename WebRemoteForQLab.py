@@ -83,6 +83,7 @@ COMMANDS = {
     "prev": "/playhead/previous",
     "next": "/playhead/next",
     "preview": "/cue/selected/preview",
+    "toggle_flag": "/cue/selected/flagged/toggle",
 }
 
 
@@ -968,7 +969,7 @@ PAGE = r"""<!DOCTYPE html>
   .menu div.current.active::after { color:#fff; }
   .menu-title { flex:none; color:var(--header); }
   .menu-box.empty .menu-label { visibility:hidden; }      /* nothing known yet: keep the space */
-  .top-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .top-bar { position:relative; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
   #ws-menu { flex:1; min-width:180px; font-size:20px; font-weight:600; }      /* the page's heading */
   .net-bar { display:flex; align-items:center; gap:0; font-size:13px; color:var(--header); background:var(--raised);
              border:1px solid var(--line); border-radius:6px; padding:5px 10px; white-space:nowrap;
@@ -980,6 +981,14 @@ PAGE = r"""<!DOCTYPE html>
                    color:var(--text); font:inherit; font-weight:600; padding:0 4px; outline:none;
                    font-variant-numeric:tabular-nums; }
   .net-note { color:var(--dim); margin-left:6px; font-size:12px; }
+  .net-quit { margin-left:8px; height:22px; padding:0 8px; border-radius:4px; border:1px solid #d9342b;
+              background:var(--panic); color:#fff; font:inherit; font-size:11px; font-weight:600; cursor:pointer; }
+  .net-quit:active { filter:brightness(var(--press)); }
+  #quit-ask { position:absolute; right:0; top:calc(100% + 6px); z-index:20; max-width:300px; padding:12px 14px;
+              border:2px solid #d9342b; border-radius:8px; background:var(--raised); color:var(--text);
+              font-size:14px; line-height:20px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
+  #quit-ask .buttons-row { display:flex; justify-content:flex-end; gap:8px; margin-top:10px; }
+  #quit-yes { background:var(--panic); color:#fff; border-color:#d9342b; }
   #ws-menu .menu-title { font-weight:400; }
   #ws-menu .menu { font-size:16px; font-weight:400; }
   .small .menu-title { display:none; }
@@ -1236,7 +1245,9 @@ PAGE = r"""<!DOCTYPE html>
 <body><div id="app">
 <div class="top-bar">
   <div id="ws-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Workspace:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div>
-  <div id="net-bar" class="net-bar hidden"><span id="net-host" class="net-host"></span>:<span id="net-port" class="net-port" title="Click to edit port"></span><span id="net-note" class="net-note hidden"></span></div>
+  <div id="net-bar" class="net-bar hidden"><span id="net-host" class="net-host"></span>:<span id="net-port" class="net-port" title="Click to edit port"></span><span id="net-note" class="net-note hidden"></span><button type="button" class="net-quit" id="net-quit" title="Quit Web Remote">Quit</button></div>
+  <div id="quit-ask" class="hidden"><b>Quit Web Remote?</b><br>This will stop the server and disconnect all browsers.
+    <div class="buttons-row"><div class="tbtn" id="quit-no">Cancel</div><div class="tbtn" id="quit-yes">Quit</div></div></div>
 </div>
   <div class="buttons">
     <div class="btn" id="go">GO</div>
@@ -1620,6 +1631,19 @@ document.getElementById("net-port").addEventListener("click", () => {
     else if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(false); }
   });
   inp.addEventListener("blur", () => finish(true));
+});
+function askQuit(on) { document.getElementById("quit-ask").classList.toggle("hidden", !on); }
+function quitAsked() { return !document.getElementById("quit-ask").classList.contains("hidden"); }
+document.getElementById("net-quit").addEventListener("click", () => askQuit(!quitAsked()));
+document.getElementById("quit-no").addEventListener("click", () => askQuit(false));
+document.getElementById("quit-yes").addEventListener("click", async () => {
+  askQuit(false);
+  try {
+    const res = await fetch("/quit", {method: "POST"});
+    if (!res.ok) { toast(await res.text()); return; }
+    toast("Web Remote stopped");
+    setLost("Web Remote stopped", false);
+  } catch { toast("Could not stop server"); }
 });
 function render(st, at = performance.now()) {
   lastState = st;
@@ -2607,6 +2631,8 @@ document.addEventListener("keydown", ev => {
     ev.preventDefault(); open.show(false);
   } else if (seekAsked() && ev.key === "Escape") {     // closes the question, no PANIC; GO keeps working
     ev.preventDefault(); if (!ev.repeat) askSeek(false);
+  } else if (quitAsked() && ev.key === "Escape") {
+    ev.preventDefault(); if (!ev.repeat) askQuit(false);
   } else if (ev.code === "Space" || ev.key === " ") {
     ev.preventDefault();
     if (!ev.repeat) { flash("go"); fire("go"); }
@@ -2622,6 +2648,9 @@ document.addEventListener("keydown", ev => {
   } else if (ev.key === "c" || ev.key === "C") {
     ev.preventDefault();
     if (!ev.repeat && canEditShow()) fire("cycle_continue");
+  } else if (ev.key === "f" || ev.key === "F") {
+    ev.preventDefault();
+    if (!ev.repeat && canEditShow()) fire("toggle_flag");
   }
 });
 </script>
@@ -2830,6 +2859,13 @@ def make_handler(hub, waveforms, login, mgr=None):
                     return
                 self._send(200, json.dumps({"port": new_port}).encode("utf-8"), "application/json")
                 return
+            if path == "/quit" and mgr:
+                if not login.allowed(self.headers.get("Cookie")):
+                    self._send(401, b"log in first")
+                    return
+                self._send(200, b"stopping")
+                mgr.stop()
+                return
             if not login.allowed(self.headers.get("Cookie")):
                 self._send(401, b"log in first")
                 return
@@ -2974,7 +3010,7 @@ def make_handler(hub, waveforms, login, mgr=None):
                     self._send(403, b"QLab only allows viewing")
                     return
                 if action in ("/edit/", "/level/", "/video/", "/script/", "/network/") or (
-                        action == "/cmd/" and name == "cycle_continue"):
+                        action == "/cmd/" and name in ("cycle_continue", "toggle_flag")):
                     if (w.qlab.request("/showMode") or {}).get("data") is True:
                         self._send(403, b"QLab is in Show Mode")
                         return
@@ -3161,6 +3197,17 @@ class ServerManager:
         if old_srv:
             old_srv.shutdown()
             old_srv.server_close()
+
+    def stop(self):
+        def _do():
+            time.sleep(0.05)
+            self._stop = True
+            with self.lock:
+                srv = self.server
+            if srv:
+                srv.shutdown()
+                srv.server_close()
+        threading.Thread(target=_do, daemon=True).start()
 
     def serve(self):
         while not self._stop:
