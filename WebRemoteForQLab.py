@@ -1059,10 +1059,6 @@ PAGE = r"""<!DOCTYPE html>
   .c-num { text-align:center; text-overflow:ellipsis; font-variant-numeric:tabular-nums; padding:0 4px; }
   .c-name, .head > .c-name { padding:0 calc(8px + 4px * var(--i, 0)) 0 36px;
            text-overflow:ellipsis; }   /* left: room for the fold arrow, right: for the group frames */
-  .row .c-name { display:flex; align-items:center; gap:5px; }
-  .c-name-txt { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .c-flag { flex:none; color:var(--seek); display:flex; align-items:center; }
-  .c-flag svg.icon { width:13px; height:13px; }
   .c-dur { position:relative; height:20px; margin-right:6px; display:flex; align-items:center;
            justify-content:flex-end; padding-right:8px; font-size:13px; font-variant-numeric:tabular-nums;
            border:1px solid transparent; border-radius:3px; }
@@ -1105,7 +1101,8 @@ PAGE = r"""<!DOCTYPE html>
   .row.playhead-inside .c-mark::before { content:""; position:absolute; left:1px; top:10px; width:9px; height:9px;
            border:2px solid var(--mark); border-radius:50%; }
   .row.selected-inside { background:var(--inside); }
-  .swatch { position:absolute; left:14px; top:0; bottom:0; width:3px; }
+  .c-flag { position:absolute; left:12px; top:0; bottom:0; display:flex; align-items:center; color:var(--seek); pointer-events:none; }
+  .c-flag svg.icon { width:12px; height:12px; }
   svg.icon { width:18px; height:18px; stroke:currentColor; fill:none; stroke-width:1.6;
              stroke-linecap:round; stroke-linejoin:round; }
   .st-run   { color:var(--green); }
@@ -1370,7 +1367,14 @@ function typeIcon(type) {
   const body = TYPES[String(type).toLowerCase().replace(/[^a-z]/g, "")] || '<circle cx="12" cy="12" r="6"/>';
   return '<svg class="icon" viewBox="0 0 24 24">' + body + '</svg>';
 }
-const COLORS = { red:"#d0342c", orange:"#e8862a", yellow:"#f5c518", green:"#3cb44b", blue:"#2f6fd6", purple:"#8e4fd0", gray:"#8e8e93" };
+const COLORS = {
+  red:"#e03c32", orange:"#f0931c", yellow:"#f5d328", green:"#2cc42c", cyan:"#28d0d0",
+  blue:"#3568e8", purple:"#9b32c4", magenta:"#cc2c88",
+  crimson:"#9a1822", peach:"#f07448", olive:"#808000", forest:"#1f6a28",
+  skyblue:"#7cb8e8", midnight:"#18287a", indigo:"#4e4290", lavender:"#cc88dc",
+  plum:"#4a104a", berry:"#6e1446", hotpink:"#f52278", gray:"#84848c", grey:"#84848c",
+};
+function cueColor(name) { return COLORS[String(name || "").toLowerCase().replace(/[^a-z]/g, "")]; }
 
 function two(v) { return String(v).padStart(2, "0"); }
 // QLab style: mm:ss.cc
@@ -1739,9 +1743,7 @@ function buildRows(st, sel, groups, inside) {
     else if (c.broken || hid.broken)  { status.innerHTML = SVG.broken; status.classList.add("st-broken"); }
     const type = el("div", "c-type"); type.innerHTML = typeIcon(c.type); type.title = c.type;
     const num = el("div", "c-num"); num.dataset.field = "number"; num.textContent = num.title = c.number;
-    const name = el("div", "c-name"); name.dataset.field = "name"; name.title = c.name || "";
-    if (c.flagged) { const fl = el("span", "c-flag"); fl.innerHTML = SVG.flag; fl.title = "Flagged"; name.append(fl); }
-    const ntxt = el("span", "c-name-txt"); ntxt.textContent = c.name || ""; name.append(ntxt);
+    const name = el("div", "c-name"); name.dataset.field = "name"; name.textContent = name.title = c.name || "";
     const durEl = el("div", "c-dur"); durEl.dataset.field = "duration"; const bar = el("div", "bar"); const txt = el("span");
     durEl.append(bar, txt);
     const elapsed = typeof c.elapsed === "number" ? c.elapsed : 0;
@@ -1776,7 +1778,9 @@ function buildRows(st, sel, groups, inside) {
       fold.innerHTML = SVG.fold;
       r.append(fold);
     }
-    if (COLORS[c.color]) r.style.background = "color-mix(in srgb, " + COLORS[c.color] + " 26%, var(--row-b))";
+    if (c.flagged) { const fl = el("div", "c-flag"); fl.innerHTML = SVG.flag; fl.title = "Flagged"; r.append(fl); }
+    const col = cueColor(c.color);
+    if (col) r.style.background = "color-mix(in srgb, " + col + " 26%, var(--row-b))";
     const into = kidsOf.get(c.parent) || frag;
     if (isGroup) {
       const g = el("div", "group"), kids = el("div", "kids");
