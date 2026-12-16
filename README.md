@@ -21,6 +21,8 @@ previous/next.
 
 ## Start
 
+Double-click **`Start.command`** (checks for Python 3.9+ and starts with `--host 0.0.0.0`) and **`Stop.command`** to stop it, or run from the terminal:
+
 ```
 python3 WebRemoteForQLab.py
 ```
@@ -63,10 +65,21 @@ and so on), the terminal says what it is.
   Choosing a cue list also switches it in QLab.
 - Seek: when switched on, tapping the waveform jumps the selected cue to that
   position, even while it is playing. Be careful with this during a show.
-- The bar at the bottom also shows or hides notes and waveform, switches between
-  dark and light mode and changes the page size. On a wide page or at a smaller
-  size, pre-wait and post-wait get their own columns.
-- Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection.
+- The bar at the bottom also shows or hides notes, waveform, and audio levels, switches between
+  dark and light mode and changes the page size. Notes start hidden by default; Audio Levels start
+  shown by default. On a wide page or at a smaller size, pre-wait and post-wait get their own columns.
+- Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection, `v` = Preview selected cue,
+  `c` = cycle continue/follow mode.
+- **Inline editing:** Double-click a cue's **number**, **name**, **duration**, **pre-wait**,
+  **post-wait**, or **Notes** to edit (press Enter, or ⌘+Enter / Ctrl+Enter in Notes, or click
+  outside to save; Esc cancels). Editing is automatically locked when QLab is in **Show Mode**.
+- **Audio Levels & Video panels:** Selecting an Audio or Video cue shows **Audio Levels**
+  (Master + Ch 1/2 by default, with `+ Ch…` to reveal more channels, matching QLab's workspace
+  volume limits). Selecting a Video cue also shows **Opacity**, **Translate X/Y**, **Scale X/Y**,
+  and **Rotate Z** / **Reset**.
+- **Network address & live port:** The top bar next to Workspace shows the URL for other
+  devices/browsers; click the port number to change it live.
+- **Audition mode:** `GO` automatically uses QLab's Audition GO when **Always Audition** is enabled.
 
 If the connection is lost, the cue list turns grey. Cues may still be running in
 QLab. Anything you press in the meantime is not carried out later. Once the
