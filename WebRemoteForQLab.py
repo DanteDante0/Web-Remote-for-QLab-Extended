@@ -1538,6 +1538,10 @@ function scrollToCue(id) {
   const list = document.getElementById("list");
   const row = document.querySelector('#rows .row[data-id="' + CSS.escape(hiddenIn.get(id) || id) + '"]');
   if (!row) return;
+  if (list.classList.contains("expanded") || list.scrollHeight <= list.clientHeight + 2) {
+    row.scrollIntoView({block: "nearest"});
+    return;
+  }
   let y = 0;
   for (let e = row; e && e !== list; e = e.offsetParent) y += e.offsetTop;
   const top = y - 58, bottom = y + 60 - list.clientHeight;      // header / one more row stay in view
