@@ -1059,6 +1059,10 @@ PAGE = r"""<!DOCTYPE html>
   .c-num { text-align:center; text-overflow:ellipsis; font-variant-numeric:tabular-nums; padding:0 4px; }
   .c-name, .head > .c-name { padding:0 calc(8px + 4px * var(--i, 0)) 0 36px;
            text-overflow:ellipsis; }   /* left: room for the fold arrow, right: for the group frames */
+  .row .c-name { display:flex; align-items:center; gap:5px; }
+  .c-name-txt { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .c-flag { flex:none; color:var(--seek); display:flex; align-items:center; }
+  .c-flag svg.icon { width:13px; height:13px; }
   .c-dur { position:relative; height:20px; margin-right:6px; display:flex; align-items:center;
            justify-content:flex-end; padding-right:8px; font-size:13px; font-variant-numeric:tabular-nums;
            border:1px solid transparent; border-radius:3px; }
@@ -1326,6 +1330,7 @@ const SVG = {
   panic: '<svg class="icon" viewBox="0 0 24 24" style="stroke-width:2.6"><circle cx="12" cy="12" r="8.5" opacity=".3"/><path d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5"/></svg>',
   fold:  '<svg class="icon" viewBox="0 0 24 24" style="stroke-width:2.4"><path d="M9 5l7 7-7 7"/></svg>',
   broken:'<svg class="icon" viewBox="0 0 24 24" style="stroke-width:1.8"><path d="M5 5l14 14M19 5L5 19"/></svg>',
+  flag:  '<svg class="icon" viewBox="0 0 24 24"><path d="M5 21V4h11l-2 4.5L16 13H5" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>',
 };
 // QLab's continueMode (0 = none). Own icons: an arrow, and an arrow starting from a bar (= the cue's end)
 const AUTO = {
@@ -1734,7 +1739,9 @@ function buildRows(st, sel, groups, inside) {
     else if (c.broken || hid.broken)  { status.innerHTML = SVG.broken; status.classList.add("st-broken"); }
     const type = el("div", "c-type"); type.innerHTML = typeIcon(c.type); type.title = c.type;
     const num = el("div", "c-num"); num.dataset.field = "number"; num.textContent = num.title = c.number;
-    const name = el("div", "c-name"); name.dataset.field = "name"; name.textContent = name.title = c.name || "";
+    const name = el("div", "c-name"); name.dataset.field = "name"; name.title = c.name || "";
+    if (c.flagged) { const fl = el("span", "c-flag"); fl.innerHTML = SVG.flag; fl.title = "Flagged"; name.append(fl); }
+    const ntxt = el("span", "c-name-txt"); ntxt.textContent = c.name || ""; name.append(ntxt);
     const durEl = el("div", "c-dur"); durEl.dataset.field = "duration"; const bar = el("div", "bar"); const txt = el("span");
     durEl.append(bar, txt);
     const elapsed = typeof c.elapsed === "number" ? c.elapsed : 0;
