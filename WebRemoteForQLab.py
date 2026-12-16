@@ -532,12 +532,18 @@ class Poller(threading.Thread):
         if ctype in ("Video", "Camera", "Text", "Fade"):
             opacity = self.data(f"/cue_id/{cid}/opacity")
             if opacity is not None:
+                layer = self.data(f"/cue_id/{cid}/layer")
+                crop = self.data(f"/cue_id/{cid}/crop")
+                if not (isinstance(crop, list) and len(crop) == 4):
+                    crop = [0.0, 0.0, 0.0, 0.0]
                 video = {
                     "opacity": float(opacity),
+                    "layer": int(layer) if isinstance(layer, (int, float)) else 0,
                     "tx": float(self.data(f"/cue_id/{cid}/translation/x") or 0),
                     "ty": float(self.data(f"/cue_id/{cid}/translation/y") or 0),
                     "sx": float(self.data(f"/cue_id/{cid}/scale/x") or 1),
                     "sy": float(self.data(f"/cue_id/{cid}/scale/y") or 1),
+                    "crop": [float(c or 0) for c in crop],
                 }
         script = None
         if ctype == "Script":
@@ -1144,16 +1150,18 @@ PAGE = r"""<!DOCTYPE html>
   .meta-num:disabled, .meta-chk input:disabled { opacity:.5; cursor:not-allowed; }
   .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
   .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
-  .vid-grid { padding:10px; display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px 14px; align-items:center; }
-  .vid-row { display:flex; flex-direction:column; gap:4px; }
-  .vid-row.wide { grid-column:1 / -1; }
-  .vid-head { display:flex; justify-content:space-between; font-size:12px; color:var(--header); font-variant-numeric:tabular-nums; }
+  .vid-grid { padding:6px 8px; display:grid; grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:6px 10px; align-items:end; }
+  .vid-row { display:flex; flex-direction:column; gap:2px; }
+  .vid-row.crop-row { grid-column:1 / -1; }
+  .vid-head { display:flex; justify-content:space-between; font-size:11px; color:var(--header); font-variant-numeric:tabular-nums; }
   .vid-head span:last-child { color:var(--text); }
-  .vid-num { width:100%; height:28px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
-             color:var(--text); font:inherit; font-size:13px; padding:0 6px; font-variant-numeric:tabular-nums; }
-  .vid-rot { display:flex; gap:6px; align-items:center; }
-  .vid-reset { height:28px; padding:0 10px; border:1px solid var(--line); border-radius:4px; background:var(--raised);
-               color:var(--text); font:inherit; font-size:12px; cursor:pointer; white-space:nowrap; }
+  .vid-ctl { display:flex; gap:4px; align-items:center; }
+  .vid-num { width:100%; min-width:0; height:24px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
+             color:var(--text); font:inherit; font-size:12px; padding:0 5px; font-variant-numeric:tabular-nums; }
+  .vid-crop { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)) auto; gap:4px; align-items:center; }
+  .vid-reset { flex:none; width:24px; height:24px; padding:0; border:1px solid var(--line); border-radius:4px; background:var(--raised);
+               color:var(--text); font:inherit; font-size:13px; line-height:1; cursor:pointer; display:flex;
+               align-items:center; justify-content:center; }
   .vid-reset:active { filter:brightness(var(--press)); }
   .insp-body { padding:8px 10px; display:flex; flex-direction:column; gap:8px; }
   .script-edit { width:100%; min-height:90px; max-height:180px; box-sizing:border-box; border:1px solid var(--line); border-radius:4px;
@@ -1957,13 +1965,19 @@ function updateInspector(sel) {
       else inp.value = k === "rate" ? String(Number(playback[k].toFixed(3))) : String(playback[k]);
     }
   }
-  if (video) {
+    if (video) {
       const frag = document.createDocumentFragment();
-      const opRow = el("div", "vid-row wide");
+      const mkReset = (title, fn) => {
+        const b = el("button", "vid-reset"); b.type = "button"; b.textContent = "\u21ba"; b.title = title;
+        b.addEventListener("click", fn);
+        return b;
+      };
+      const opRow = el("div", "vid-row");
       const opHead = el("div", "vid-head");
       const opLbl = el("span"); opLbl.textContent = "Opacity";
       const opVal = el("span"); opVal.textContent = Math.round(video.opacity * 100) + "%";
       opHead.append(opLbl, opVal);
+      const opCtl = el("div", "vid-ctl");
       const opRng = el("input");
       opRng.type = "range"; opRng.min = "0"; opRng.max = "100"; opRng.step = "1";
       opRng.value = String(Math.round(video.opacity * 100));
@@ -1983,42 +1997,83 @@ function updateInspector(sel) {
         sendVideo(cid, "opacity", (pct / 100).toFixed(3), true);
         inspBusy = null;
       });
-      opRow.append(opHead, opRng); frag.append(opRow);
-      for (const [key, label, prop, step, min] of [
-        ["tx", "Translate X", "translation/x", "10", null],
-        ["ty", "Translate Y", "translation/y", "10", null],
-        ["sx", "Scale X", "scale/x", "0.05", "0"],
-        ["sy", "Scale Y", "scale/y", "0.05", "0"],
+      opCtl.append(opRng, mkReset("Reset opacity", () => {
+        opRng.value = "100"; opVal.textContent = "100%"; sendVideo(cid, "opacity", 1, true);
+      }));
+      opRow.append(opHead, opCtl); frag.append(opRow);
+      for (const [key, label, prop, step, min, defVal] of [
+        ["layer", "Layer", "layer", "1", null, 0],
+        ["tx", "Translate X", "translation/x", "10", null, 0],
+        ["ty", "Translate Y", "translation/y", "10", null, 0],
+        ["sx", "Scale X", "scale/x", "0.05", "0", 1],
+        ["sy", "Scale Y", "scale/y", "0.05", "0", 1],
       ]) {
         const row = el("div", "vid-row");
         const head = el("div", "vid-head");
         const l = el("span"); l.textContent = label;
         head.append(l, el("span"));
+        const ctl = el("div", "vid-ctl");
         const inp = el("input", "vid-num");
         inp.type = "number"; inp.step = step; if (min !== null) inp.min = min;
-        inp.value = String(Number(video[key].toFixed(2)));
+        inp.value = String(key === "layer" ? video.layer : Number(video[key].toFixed(2)));
         inp.dataset.insp = "vid:" + key;
+        inp.addEventListener("change", () => {
+          const n = key === "layer" ? parseInt(inp.value, 10) : parseFloat(inp.value);
+          if (Number.isFinite(n)) sendVideo(cid, prop, n, true);
+        });
+        ctl.append(inp, mkReset("Reset " + label, () => {
+          inp.value = String(defVal); sendVideo(cid, prop, defVal, true);
+        }));
+        row.append(head, ctl); frag.append(row);
+      }
+      const rotInputs = [];
+      for (const [axis, label, prop] of [
+        ["rx", "Rotate X", "rotate/x"],
+        ["ry", "Rotate Y", "rotate/y"],
+        ["rz", "Rotate Z", "rotate/z"],
+      ]) {
+        const row = el("div", "vid-row");
+        const head = el("div", "vid-head");
+        const l = el("span"); l.textContent = label + " (deg)";
+        head.append(l, el("span"));
+        const ctl = el("div", "vid-ctl");
+        const inp = el("input", "vid-num");
+        inp.type = "number"; inp.step = "1"; inp.placeholder = "0";
+        inp.dataset.insp = "vid:" + axis;
         inp.addEventListener("change", () => {
           const n = parseFloat(inp.value);
           if (Number.isFinite(n)) sendVideo(cid, prop, n, true);
         });
-        row.append(head, inp); frag.append(row);
+        rotInputs.push(inp);
+        ctl.append(inp, mkReset("Reset rotation", () => {
+          for (const ri of rotInputs) ri.value = "";
+          sendVideo(cid, "resetRotation", 0, true);
+        }));
+        row.append(head, ctl); frag.append(row);
       }
-      const rotRow = el("div", "vid-row");
-      const rotHead = el("div", "vid-head");
-      const rl = el("span"); rl.textContent = "Rotate Z (deg)";
-      rotHead.append(rl, el("span"));
-      const rotBox = el("div", "vid-rot");
-      const rotInp = el("input", "vid-num");
-      rotInp.type = "number"; rotInp.step = "1"; rotInp.placeholder = "0";
-      rotInp.dataset.insp = "vid:rz";
-      rotInp.addEventListener("change", () => {
-        const n = parseFloat(rotInp.value);
-        if (Number.isFinite(n)) sendVideo(cid, "rotate/z", n, true);
+      const cropRow = el("div", "vid-row crop-row");
+      const cropHead = el("div", "vid-head");
+      const cl = el("span"); cl.textContent = "Crop (Top / Bottom / Left / Right)";
+      cropHead.append(cl, el("span"));
+      const cropBox = el("div", "vid-crop");
+      const cropNames = ["top", "bottom", "left", "right"];
+      const cropInputs = cropNames.map((cn, idx) => {
+        const inp = el("input", "vid-num");
+        inp.type = "number"; inp.min = "0"; inp.step = "1"; inp.title = cn; inp.placeholder = cn[0].toUpperCase();
+        inp.value = String(Number((video.crop[idx] || 0).toFixed(1)));
+        inp.dataset.insp = "vid:crop" + idx;
+        inp.addEventListener("change", () => {
+          const vals = cropInputs.map(ci => Math.max(0, parseFloat(ci.value) || 0));
+          post("/video/" + encodeURIComponent(cid) + "?prop=crop&top=" + vals[0] + "&bottom=" + vals[1] + "&left=" + vals[2] + "&right=" + vals[3], "Video");
+        });
+        cropBox.append(inp);
+        return inp;
       });
-      const rst = el("button", "vid-reset"); rst.type = "button"; rst.textContent = "Reset";
-      rst.addEventListener("click", () => { rotInp.value = ""; sendVideo(cid, "resetRotation", 0, true); });
-      rotBox.append(rotInp, rst); rotRow.append(rotHead, rotBox); frag.append(rotRow);
+      cropBox.append(mkReset("Reset crop", () => {
+        for (const ci of cropInputs) ci.value = "0";
+        post("/video/" + encodeURIComponent(cid) + "?prop=crop&top=0&bottom=0&left=0&right=0", "Video");
+      }));
+      cropRow.append(cropHead, cropBox); frag.append(cropRow);
       vg.replaceChildren(frag);
     } else vg.replaceChildren();
   }
@@ -2052,8 +2107,13 @@ function updateInspector(sel) {
       if (k === "opacity") {
         const pct = Math.round(video.opacity * 100);
         inp.value = String(pct);
-        inp.previousSibling.lastChild.textContent = pct + "%";
-      } else if (k !== "rz") {
+        inp.closest(".vid-row").querySelector(".vid-head span:last-child").textContent = pct + "%";
+      } else if (k === "layer") {
+        inp.value = String(video.layer);
+      } else if (k.startsWith("crop")) {
+        const idx = parseInt(k.slice(4), 10);
+        inp.value = String(Number(((video.crop && video.crop[idx]) || 0).toFixed(1)));
+      } else if (k !== "rx" && k !== "ry" && k !== "rz") {
         inp.value = String(Number(video[k].toFixed(2)));
       }
     }
@@ -2494,7 +2554,8 @@ EDIT_FIELDS = {"name", "number", "duration", "preWait", "postWait", "notes",
                "playCount", "infiniteLoop", "rate", "preservePitch", "stopTargetWhenDone"}
 
 
-VIDEO_PROPS = {"opacity", "translation/x", "translation/y", "scale/x", "scale/y", "rotate/z", "resetRotation"}
+VIDEO_PROPS = {"opacity", "layer", "translation/x", "translation/y", "scale/x", "scale/y",
+               "rotate/x", "rotate/y", "rotate/z", "resetRotation", "crop"}
 
 
 def set_script_source(qlab, cid, source):
@@ -2800,13 +2861,23 @@ def make_handler(hub, waveforms, login, mgr=None):
                     self._send(400, b"bad network edit")
                     return
             video_prop, video_val = query.get("prop", ""), None
+            video_crop = None
             if action == "/video/":
                 if video_prop not in VIDEO_PROPS:
                     self._send(400, b"bad video prop")
                     return
-                if video_prop != "resetRotation":
+                if video_prop == "crop":
                     try:
-                        video_val = float(query.get("value", ""))
+                        video_crop = [float(query.get(k, "0")) for k in ("top", "bottom", "left", "right")]
+                    except ValueError:
+                        self._send(400, b"bad crop")
+                        return
+                    if not all(math.isfinite(c) and c >= 0 for c in video_crop):
+                        self._send(400, b"bad crop")
+                        return
+                elif video_prop != "resetRotation":
+                    try:
+                        video_val = int(query.get("value", "")) if video_prop == "layer" else float(query.get("value", ""))
                     except ValueError:
                         self._send(400, b"bad value")
                         return
@@ -2844,6 +2915,8 @@ def make_handler(hub, waveforms, login, mgr=None):
                 elif action == "/video/":
                     if video_prop == "resetRotation":
                         w.qlab.send(f"/cue_id/{name}/resetRotation")
+                    elif video_prop == "crop":
+                        w.qlab.send(f"/cue_id/{name}/crop", *video_crop)
                     else:
                         w.qlab.send(f"/cue_id/{name}/{video_prop}", video_val)
                 elif action == "/script/":
