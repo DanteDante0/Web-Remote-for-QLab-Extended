@@ -1153,7 +1153,11 @@ PAGE = r"""<!DOCTYPE html>
   .vid-grid { padding:6px 8px; display:flex; flex-wrap:wrap; gap:6px 8px; align-items:stretch; }
   .vid-group { display:flex; flex-direction:column; gap:5px; padding:6px 8px; border:1px solid var(--line);
                border-radius:6px; background:var(--bg); }
-  .vid-group-title { font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; color:var(--dim); }
+  .vid-group-title { font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; color:var(--dim);
+                     display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .vid-lock { border:1px solid var(--line); border-radius:4px; background:var(--raised); color:var(--dim);
+              font:inherit; font-size:10px; text-transform:none; letter-spacing:0; padding:1px 6px; cursor:pointer; }
+  .vid-lock.on { background:var(--select); border-color:var(--select); color:#fff; }
   .vid-group-row { display:flex; flex-wrap:wrap; gap:6px 8px; align-items:flex-end; }
   .vid-row { display:flex; flex-direction:column; gap:2px; }
   .vid-head { display:flex; justify-content:space-between; gap:6px; font-size:11px; color:var(--header); font-variant-numeric:tabular-nums; white-space:nowrap; }
@@ -1780,6 +1784,7 @@ function tickRows() {
 
 // ---------------------------------------------------------------- inspector (levels + video)
 let inspCueId = null, inspLevelCount = 0, inspHasVideo = false, inspMetaKey = "", inspBusy = null, inspSendAt = 0;
+let scaleLocked = localStorage.getItem("qlab_scale_lock") !== "0";
 let minDb = -60, maxDb = 12;
 let extraCh = new Set();
 try { extraCh = new Set(JSON.parse(localStorage.getItem("qlab_extra_channels") || "[]").filter(n => Number.isInteger(n) && n >= 3)); } catch {}
@@ -1983,9 +1988,9 @@ function updateInspector(sel) {
         const r = el("div", "vid-group-row");
         g.append(t, r);
         frag.append(g);
-        return r;
+        return {title: t, row: r};
       };
-      const outGroup = mkGroup("Output");
+      const outGroup = mkGroup("Output").row;
       const opRow = el("div", "vid-row");
       const opHead = el("div", "vid-head");
       const opLbl = el("span"); opLbl.textContent = "Opacity";
@@ -2016,7 +2021,17 @@ function updateInspector(sel) {
       }));
       opRow.append(opHead, opCtl); outGroup.append(opRow);
 
-      const posGroup = mkGroup("Position & Scale");
+      const posGrpObj = mkGroup("Position & Scale"), posGroup = posGrpObj.row;
+      const lockBtn = el("button", "vid-lock" + (scaleLocked ? " on" : ""));
+      lockBtn.type = "button"; lockBtn.textContent = "\ud83d\udd17 Lock Scale";
+      lockBtn.title = "Lock Scale X and Scale Y together";
+      lockBtn.addEventListener("click", () => {
+        scaleLocked = !scaleLocked;
+        lockBtn.classList.toggle("on", scaleLocked);
+        try { localStorage.setItem("qlab_scale_lock", scaleLocked ? "1" : "0"); } catch {}
+      });
+      posGrpObj.title.append(lockBtn);
+      const vidInputs = {};
       for (const [grp, key, label, prop, step, min, max, defVal] of [
         [outGroup, "layer", "Layer", "layer", "1", "0", "1000", 1000],
         [posGroup, "tx", "Translate X", "translation/x", "10", null, null, 0],
@@ -2035,10 +2050,21 @@ function updateInspector(sel) {
         inp.type = "number"; inp.step = step; if (min !== null) inp.min = min; if (max !== null) inp.max = max;
         inp.value = String(key === "layer" ? video.layer : Number(video[key].toFixed(2)));
         inp.dataset.insp = "vid:" + key;
+        vidInputs[key] = inp;
         inp.addEventListener("change", () => {
           const n = key === "layer" ? Math.max(0, Math.min(1000, parseInt(inp.value, 10))) : parseFloat(inp.value);
-          if (Number.isFinite(n)) {
-            if (key === "layer") { inp.value = String(n); tag.textContent = n === 1000 ? "Top" : n === 0 ? "Bottom" : ""; }
+          if (!Number.isFinite(n)) return;
+          if (key === "layer") { inp.value = String(n); tag.textContent = n === 1000 ? "Top" : n === 0 ? "Bottom" : ""; }
+          if (scaleLocked && (key === "sx" || key === "sy")) {
+            const otherKey = key === "sx" ? "sy" : "sx";
+            const otherProp = key === "sx" ? "scale/y" : "scale/x";
+            const curVid = (lastState && lastState.sel && lastState.sel.video) || video;
+            const prev = curVid[key], otherPrev = curVid[otherKey];
+            const otherNew = (prev > 0 && otherPrev > 0) ? Number((otherPrev * (n / prev)).toFixed(2)) : n;
+            vidInputs[otherKey].value = String(otherNew);
+            sendVideo(cid, prop, n, true);
+            sendVideo(cid, otherProp, otherNew, true);
+          } else {
             sendVideo(cid, prop, n, true);
           }
         });
@@ -2046,11 +2072,17 @@ function updateInspector(sel) {
           inp.value = String(defVal);
           if (key === "layer") tag.textContent = "Top";
           sendVideo(cid, prop, defVal, true);
+          if (scaleLocked && (key === "sx" || key === "sy")) {
+            const otherKey = key === "sx" ? "sy" : "sx";
+            const otherProp = key === "sx" ? "scale/y" : "scale/x";
+            vidInputs[otherKey].value = String(defVal);
+            sendVideo(cid, otherProp, defVal, true);
+          }
         }));
         row.append(head, ctl); grp.append(row);
       }
 
-      const rotGroup = mkGroup("Rotation");
+      const rotGroup = mkGroup("Rotation").row;
       const rotInputs = [];
       for (const [axis, label, prop] of [
         ["rx", "X (deg)", "rotate/x"],
@@ -2077,7 +2109,7 @@ function updateInspector(sel) {
         row.append(head, ctl); rotGroup.append(row);
       }
 
-      const cropGroup = mkGroup("Crop");
+      const cropGroup = mkGroup("Crop").row;
       const cropRow = el("div", "vid-row");
       const cropHead = el("div", "vid-head");
       const cl = el("span"); cl.textContent = "Top / Bottom / Left / Right";
