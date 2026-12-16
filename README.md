@@ -9,7 +9,7 @@ It shows the active cue list with running times, the selected cue's notes and
 its waveform, and has buttons for GO, STOP (selected cue), PANIC and
 previous/next.
 
-<img src="docs/screenshot-v2.jpg" alt="Cue list with nested groups, scrollable notes, waveform, vertical audio levels, and network address/port" width="600">
+<img src="docs/screenshot-v2.png" alt="Cue list, scrollable notes, waveform, vertical audio levels, video controls, and network address/port" width="600">
 
 ## Requirements
 
@@ -73,10 +73,16 @@ and so on), the terminal says what it is.
 - **Inline editing:** Double-click a cue's **number**, **name**, **duration**, **pre-wait**,
   **post-wait**, or **Notes** to edit (press Enter, or ⌘+Enter / Ctrl+Enter in Notes, or click
   outside to save; Esc cancels). Editing is automatically locked when QLab is in **Show Mode**.
-- **Audio Levels & Video panels:** Selecting an Audio or Video cue shows **Audio Levels**
-  (Master + Ch 1/2 by default, with `+ Ch…` to reveal more channels, matching QLab's workspace
-  volume limits). Selecting a Video cue also shows **Opacity**, **Translate X/Y**, **Scale X/Y**,
-  and **Rotate Z** / **Reset**.
+- **Audio Levels, Video, Script & Network panels:**
+  - **Audio Levels** (Audio, Video, and Fade cues): vertical faders defaulting to Master + Ch 1/2
+    (with `+ Ch…` to reveal more channels, matching QLab's workspace volume limits), plus
+    **Play Count**, **Infinite Loop**, **Rate**, **Preserve Pitch**, and **Stop Target When Done**
+    (for Fade cues).
+  - **Video** (Video, Camera, Text, and Fade cues): **Output** (Opacity, Layer 0–1000),
+    **Position & Scale** (Translate X/Y, Scale X/Y with **Lock Scale**), **Rotation** (X/Y/Z),
+    and **Crop** (Top/Bottom/Left/Right), each with `↺` reset buttons.
+  - **Script & Network:** Edit and compile Script cues (locally via AppleScript), and edit Network
+    cue **Patch** and **Custom Message**, with toolbar toggles for **Script** and **Network**.
 - **Network address & live port:** The top bar next to Workspace shows the URL for other
   devices/browsers; click the port number to change it live.
 - **Audition mode:** `GO` automatically uses QLab's Audition GO when **Always Audition** is enabled.
@@ -84,8 +90,6 @@ and so on), the terminal says what it is.
 If the connection is lost, the cue list turns grey. Cues may still be running in
 QLab. Anything you press in the meantime is not carried out later. Once the
 connection is back, check QLab and press again if needed.
-
-<img src="docs/screenshot-compact.png" alt="Compact view at 80% with a folded group, the workspace menu, pre-wait and post-wait columns, notes hidden and Seek switched on" width="600">
 
 The waveform is read from the cue's media file, so the files must be on the
 Mac that runs the script.
