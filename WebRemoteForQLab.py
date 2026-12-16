@@ -551,12 +551,31 @@ class Poller(threading.Thread):
                 "patch": int(patch) if isinstance(patch, (int, float)) else None,
                 "customString": msg if isinstance(msg, str) else "",
             }
+        playback = None
+        if ctype in ("Audio", "Video"):
+            pc = self.data(f"/cue_id/{cid}/playCount")
+            il = self.data(f"/cue_id/{cid}/infiniteLoop")
+            rt = self.data(f"/cue_id/{cid}/rate")
+            pp = self.data(f"/cue_id/{cid}/preservePitch")
+            if any(x is not None for x in (pc, il, rt, pp)):
+                playback = {
+                    "playCount": int(pc) if isinstance(pc, (int, float)) else None,
+                    "infiniteLoop": bool(il) if il is not None else None,
+                    "rate": float(rt) if isinstance(rt, (int, float)) else None,
+                    "preservePitch": bool(pp) if pp is not None else None,
+                }
+        stop_target = None
+        if ctype == "Fade":
+            st = self.data(f"/cue_id/{cid}/stopTargetWhenDone")
+            if st is not None:
+                stop_target = bool(st)
         return {"id": cid, "type": ctype, "number": row["number"], "name": row["name"],
                 "duration": row["duration"], "running": row["running"] and not row.get("wait"),
                 "paused": row["paused"], "elapsed": elapsed, "hasMedia": bool(media["file"]),
                 "mediaKey": media_key(media),
                 "start": media["start"], "end": media["end"], "rate": media["rate"],
-                "levels": levels, "video": video, "script": script, "network": network}
+                "levels": levels, "video": video, "script": script, "network": network,
+                "playback": playback, "stopTargetWhenDone": stop_target}
 
     def media_of(self, cid):
         with self.media_lock:
@@ -1116,6 +1135,13 @@ PAGE = r"""<!DOCTYPE html>
   .lvl-item input[type=range]::-moz-range-track { width:6px; background:var(--line); border-radius:3px; }
   .lvl-item input[type=range]::-moz-range-thumb { width:22px; height:14px; border-radius:3px; background:var(--select);
                                                   border:1px solid rgba(255,255,255,.35); }
+  .lvl-meta { padding:6px 10px 8px; border-top:1px solid var(--line); display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; }
+  .meta-field { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--header); }
+  .meta-num { width:64px; height:24px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
+              color:var(--text); font:inherit; font-size:12px; padding:0 6px; font-variant-numeric:tabular-nums; }
+  .meta-chk { display:flex; align-items:center; gap:5px; font-size:12px; color:var(--text); cursor:pointer; user-select:none; }
+  .meta-chk input { accent-color:var(--select); cursor:pointer; }
+  .meta-num:disabled, .meta-chk input:disabled { opacity:.5; cursor:not-allowed; }
   .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
   .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
   .vid-grid { padding:10px; display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px 14px; align-items:center; }
@@ -1216,10 +1242,12 @@ PAGE = r"""<!DOCTYPE html>
   <div class="insp hidden" id="levels-panel">
     <div class="title"><span>Audio Levels</span><span class="lvl-tools"><span class="show-badge hidden" id="levels-lock">SHOW MODE</span><select class="lvl-add" id="lvl-add" title="Show more channels"></select></span></div>
     <div class="levels-grid" id="levels-grid"></div>
+    <div class="lvl-meta hidden" id="levels-meta"></div>
   </div>
   <div class="insp hidden" id="video-panel">
     <div class="title"><span>Video</span><span class="show-badge hidden" id="video-lock">SHOW MODE</span></div>
     <div class="vid-grid" id="video-grid"></div>
+    <div class="lvl-meta hidden" id="video-meta"></div>
   </div>
   <div class="insp hidden" id="script-panel">
     <div class="title"><span>Script</span><span class="lvl-tools"><span class="show-badge hidden" id="script-lock">SHOW MODE</span><button type="button" class="lvl-add" id="script-compile">Save &amp; Compile</button></span></div>
@@ -1738,7 +1766,7 @@ function tickRows() {
 }
 
 // ---------------------------------------------------------------- inspector (levels + video)
-let inspCueId = null, inspLevelCount = 0, inspHasVideo = false, inspBusy = null, inspSendAt = 0;
+let inspCueId = null, inspLevelCount = 0, inspHasVideo = false, inspMetaKey = "", inspBusy = null, inspSendAt = 0;
 let minDb = -60, maxDb = 12;
 let extraCh = new Set();
 try { extraCh = new Set(JSON.parse(localStorage.getItem("qlab_extra_channels") || "[]").filter(n => Number.isInteger(n) && n >= 3)); } catch {}
@@ -1810,14 +1838,18 @@ function updateInspector(sel) {
   const video = sel && sel.video ? sel.video : null;
   const script = sel && sel.script ? sel.script : null;
   const network = sel && sel.network ? sel.network : null;
-  lp.classList.toggle("hidden", !levels || !view.levels);
+  const playback = sel && sel.playback ? sel.playback : null;
+  const stopTarget = sel && typeof sel.stopTargetWhenDone === "boolean" ? sel.stopTargetWhenDone : null;
+  const showLevelsPanel = (levels || playback || stopTarget !== null) && view.levels;
+  lp.classList.toggle("hidden", !showLevelsPanel);
   vp.classList.toggle("hidden", !video);
   sp.classList.toggle("hidden", !script || !view.script);
   np.classList.toggle("hidden", !network || !view.network);
   const cid = sel ? sel.id : null;
-  const rebuild = cid !== inspCueId || (levels ? levels.length : 0) !== inspLevelCount || !!video !== inspHasVideo;
+  const metaKey = (playback ? Object.keys(playback).filter(k => playback[k] !== null).join(",") : "") + "|" + (stopTarget !== null ? "1" : "0");
+  const rebuild = cid !== inspCueId || (levels ? levels.length : 0) !== inspLevelCount || !!video !== inspHasVideo || metaKey !== inspMetaKey;
   if (rebuild) {
-    inspCueId = cid; inspLevelCount = levels ? levels.length : 0; inspHasVideo = !!video; inspBusy = null;
+    inspCueId = cid; inspLevelCount = levels ? levels.length : 0; inspHasVideo = !!video; inspMetaKey = metaKey; inspBusy = null;
     if (levels) {
       fillLevelSelect(levels.length);
       const frag = document.createDocumentFragment();
@@ -1857,7 +1889,75 @@ function updateInspector(sel) {
       }
       lg.replaceChildren(frag);
     } else lg.replaceChildren();
-    if (video) {
+    const lm = document.getElementById("levels-meta");
+    const vm = document.getElementById("video-meta");
+    const addMetaControls = (container, pb, st) => {
+      const frag = document.createDocumentFragment();
+      if (pb && pb.playCount !== null) {
+        const f = el("label", "meta-field"); f.textContent = "Play Count";
+        const inp = el("input", "meta-num"); inp.type = "number"; inp.min = "1"; inp.step = "1";
+        inp.value = String(pb.playCount); inp.dataset.meta = "playCount";
+        inp.addEventListener("change", () => {
+          if (!canEditShow()) return;
+          const n = parseInt(inp.value, 10);
+          if (Number.isInteger(n) && n >= 1) post("/edit/" + encodeURIComponent(cid) + "?field=playCount&value=" + n, "Play Count");
+        });
+        f.append(inp); frag.append(f);
+      }
+      if (pb && pb.infiniteLoop !== null) {
+        const lbl = el("label", "meta-chk");
+        const chk = el("input"); chk.type = "checkbox"; chk.checked = pb.infiniteLoop; chk.dataset.meta = "infiniteLoop";
+        chk.addEventListener("change", () => {
+          if (!canEditShow()) { chk.checked = !chk.checked; return; }
+          post("/edit/" + encodeURIComponent(cid) + "?field=infiniteLoop&value=" + (chk.checked ? "1" : "0"), "Infinite Loop");
+        });
+        lbl.append(chk, "Infinite Loop"); frag.append(lbl);
+      }
+      if (pb && pb.rate !== null) {
+        const f = el("label", "meta-field"); f.textContent = "Rate";
+        const inp = el("input", "meta-num"); inp.type = "number"; inp.min = "0.03"; inp.max = "33"; inp.step = "0.05";
+        inp.value = String(Number(pb.rate.toFixed(3))); inp.dataset.meta = "rate";
+        inp.addEventListener("change", () => {
+          if (!canEditShow()) return;
+          const n = parseFloat(inp.value);
+          if (Number.isFinite(n) && n >= 0.03 && n <= 33) post("/edit/" + encodeURIComponent(cid) + "?field=rate&value=" + n, "Rate");
+        });
+        f.append(inp); frag.append(f);
+      }
+      if (pb && pb.preservePitch !== null) {
+        const lbl = el("label", "meta-chk");
+        const chk = el("input"); chk.type = "checkbox"; chk.checked = pb.preservePitch; chk.dataset.meta = "preservePitch";
+        chk.addEventListener("change", () => {
+          if (!canEditShow()) { chk.checked = !chk.checked; return; }
+          post("/edit/" + encodeURIComponent(cid) + "?field=preservePitch&value=" + (chk.checked ? "1" : "0"), "Preserve Pitch");
+        });
+        lbl.append(chk, "Preserve Pitch"); frag.append(lbl);
+      }
+      if (st !== null) {
+        const lbl = el("label", "meta-chk");
+        const chk = el("input"); chk.type = "checkbox"; chk.checked = st; chk.dataset.meta = "stopTargetWhenDone";
+        chk.addEventListener("change", () => {
+          if (!canEditShow()) { chk.checked = !chk.checked; return; }
+          post("/edit/" + encodeURIComponent(cid) + "?field=stopTargetWhenDone&value=" + (chk.checked ? "1" : "0"), "Stop Target");
+        });
+        lbl.append(chk, "Stop Target When Done"); frag.append(lbl);
+      }
+      container.replaceChildren(frag);
+      container.classList.toggle("hidden", !container.childNodes.length);
+    };
+    addMetaControls(lm, playback, (levels || !video) ? stopTarget : null);
+    addMetaControls(vm, null, (!levels && video) ? stopTarget : null);
+    for (const inp of document.querySelectorAll("#levels-meta input, #video-meta input")) {
+    inp.disabled = locked;
+    if (document.activeElement === inp) continue;
+    const k = inp.dataset.meta;
+    if (k === "stopTargetWhenDone" && stopTarget !== null) inp.checked = stopTarget;
+    else if (playback && playback[k] !== null && playback[k] !== undefined) {
+      if (inp.type === "checkbox") inp.checked = !!playback[k];
+      else inp.value = k === "rate" ? String(Number(playback[k].toFixed(3))) : String(playback[k]);
+    }
+  }
+  if (video) {
       const frag = document.createDocumentFragment();
       const opRow = el("div", "vid-row wide");
       const opHead = el("div", "vid-head");
@@ -1931,6 +2031,16 @@ function updateInspector(sel) {
       const v = levels[ch];
       rng.value = v === null || v < minDb ? String(minDb) : String(Math.min(maxDb, v));
       rng.parentElement.querySelector(".lvl-val").textContent = fmtDb(v);
+    }
+  }
+  for (const inp of document.querySelectorAll("#levels-meta input, #video-meta input")) {
+    inp.disabled = locked;
+    if (document.activeElement === inp) continue;
+    const k = inp.dataset.meta;
+    if (k === "stopTargetWhenDone" && stopTarget !== null) inp.checked = stopTarget;
+    else if (playback && playback[k] !== null && playback[k] !== undefined) {
+      if (inp.type === "checkbox") inp.checked = !!playback[k];
+      else inp.value = k === "rate" ? String(Number(playback[k].toFixed(3))) : String(playback[k]);
     }
   }
   if (video) {
@@ -2380,7 +2490,8 @@ document.addEventListener("keydown", ev => {
 
 # ---------------------------------------------------------------- HTTP
 
-EDIT_FIELDS = {"name", "number", "duration", "preWait", "postWait", "notes"}
+EDIT_FIELDS = {"name", "number", "duration", "preWait", "postWait", "notes",
+               "playCount", "infiniteLoop", "rate", "preservePitch", "stopTargetWhenDone"}
 
 
 VIDEO_PROPS = {"opacity", "translation/x", "translation/y", "scale/x", "scale/y", "rotate/z", "resetRotation"}
@@ -2621,6 +2732,29 @@ def make_handler(hub, waveforms, login, mgr=None):
                     if not (math.isfinite(edit_val) and edit_val >= 0):
                         self._send(400, b"bad time")
                         return
+                elif edit_field == "rate":
+                    try:
+                        edit_val = float(edit_val)
+                    except ValueError:
+                        self._send(400, b"bad rate")
+                        return
+                    if not (math.isfinite(edit_val) and 0.03 <= edit_val <= 33.0):
+                        self._send(400, b"rate must be 0.03 to 33.0")
+                        return
+                elif edit_field == "playCount":
+                    try:
+                        edit_val = int(edit_val)
+                    except ValueError:
+                        self._send(400, b"bad play count")
+                        return
+                    if edit_val < 1:
+                        self._send(400, b"play count must be >= 1")
+                        return
+                elif edit_field in ("infiniteLoop", "preservePitch", "stopTargetWhenDone"):
+                    if edit_val not in ("0", "1"):
+                        self._send(400, b"bad toggle")
+                        return
+                    edit_val = int(edit_val)
             level_ch, level_db = None, None
             if action == "/level/":
                 try:
