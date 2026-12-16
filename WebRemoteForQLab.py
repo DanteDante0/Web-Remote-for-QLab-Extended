@@ -1370,7 +1370,7 @@ function typeIcon(type) {
   const body = TYPES[String(type).toLowerCase().replace(/[^a-z]/g, "")] || '<circle cx="12" cy="12" r="6"/>';
   return '<svg class="icon" viewBox="0 0 24 24">' + body + '</svg>';
 }
-const COLORS = { red:"#d0342c", orange:"#e8862a", green:"#3cb44b", blue:"#2f6fd6", purple:"#8e4fd0" };
+const COLORS = { red:"#d0342c", orange:"#e8862a", yellow:"#f5c518", green:"#3cb44b", blue:"#2f6fd6", purple:"#8e4fd0", gray:"#8e8e93" };
 
 function two(v) { return String(v).padStart(2, "0"); }
 // QLab style: mm:ss.cc
@@ -1776,7 +1776,7 @@ function buildRows(st, sel, groups, inside) {
       fold.innerHTML = SVG.fold;
       r.append(fold);
     }
-    if (COLORS[c.color]) { const sw = el("div", "swatch"); sw.style.background = COLORS[c.color]; r.append(sw); }
+    if (COLORS[c.color]) r.style.background = "color-mix(in srgb, " + COLORS[c.color] + " 26%, var(--row-b))";
     const into = kidsOf.get(c.parent) || frag;
     if (isGroup) {
       const g = el("div", "group"), kids = el("div", "kids");
