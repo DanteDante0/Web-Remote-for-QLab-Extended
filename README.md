@@ -9,7 +9,7 @@ It shows the active cue list with running times, the selected cue's notes and
 its waveform, and has buttons for GO, STOP (selected cue), PANIC and
 previous/next.
 
-<img src="docs/screenshot-v2.png" alt="Cue list, scrollable notes, waveform, vertical audio levels, video controls, and network address/port" width="600">
+<img src="docs/screenshot-v2.jpg" alt="Cue list, scrollable notes, waveform, vertical audio levels, video controls, and network address/port" width="600">
 
 ## Requirements
 
