@@ -1150,15 +1150,16 @@ PAGE = r"""<!DOCTYPE html>
   .meta-num:disabled, .meta-chk input:disabled { opacity:.5; cursor:not-allowed; }
   .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
   .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
-  .vid-grid { padding:6px 8px; display:grid; grid-template-columns:repeat(auto-fill, minmax(128px, 1fr)); gap:6px 10px; align-items:end; }
+  .vid-grid { padding:6px 8px; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:flex-end; }
   .vid-row { display:flex; flex-direction:column; gap:2px; }
-  .vid-row.crop-row { grid-column:1 / -1; }
-  .vid-head { display:flex; justify-content:space-between; font-size:11px; color:var(--header); font-variant-numeric:tabular-nums; }
+  .vid-head { display:flex; justify-content:space-between; gap:6px; font-size:11px; color:var(--header); font-variant-numeric:tabular-nums; white-space:nowrap; }
   .vid-head span:last-child { color:var(--text); }
   .vid-ctl { display:flex; gap:4px; align-items:center; }
-  .vid-num { width:100%; min-width:0; height:24px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
+  .vid-op-rng { width:92px; accent-color:var(--select); cursor:pointer; }
+  .vid-num { width:64px; min-width:0; height:24px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
              color:var(--text); font:inherit; font-size:12px; padding:0 5px; font-variant-numeric:tabular-nums; }
-  .vid-crop { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)) auto; gap:4px; align-items:center; }
+  .vid-crop { display:flex; gap:4px; align-items:center; }
+  .vid-crop .vid-num { width:54px; }
   .vid-reset { flex:none; width:24px; height:24px; padding:0; border:1px solid var(--line); border-radius:4px; background:var(--raised);
                color:var(--text); font:inherit; font-size:13px; line-height:1; cursor:pointer; display:flex;
                align-items:center; justify-content:center; }
@@ -1978,7 +1979,7 @@ function updateInspector(sel) {
       const opVal = el("span"); opVal.textContent = Math.round(video.opacity * 100) + "%";
       opHead.append(opLbl, opVal);
       const opCtl = el("div", "vid-ctl");
-      const opRng = el("input");
+      const opRng = el("input", "vid-op-rng");
       opRng.type = "range"; opRng.min = "0"; opRng.max = "100"; opRng.step = "1";
       opRng.value = String(Math.round(video.opacity * 100));
       opRng.dataset.insp = "vid:opacity";
@@ -2001,28 +2002,35 @@ function updateInspector(sel) {
         opRng.value = "100"; opVal.textContent = "100%"; sendVideo(cid, "opacity", 1, true);
       }));
       opRow.append(opHead, opCtl); frag.append(opRow);
-      for (const [key, label, prop, step, min, defVal] of [
-        ["layer", "Layer", "layer", "1", null, 0],
-        ["tx", "Translate X", "translation/x", "10", null, 0],
-        ["ty", "Translate Y", "translation/y", "10", null, 0],
-        ["sx", "Scale X", "scale/x", "0.05", "0", 1],
-        ["sy", "Scale Y", "scale/y", "0.05", "0", 1],
+      for (const [key, label, prop, step, min, max, defVal] of [
+        ["layer", "Layer", "layer", "1", "0", "1000", 1000],
+        ["tx", "Translate X", "translation/x", "10", null, null, 0],
+        ["ty", "Translate Y", "translation/y", "10", null, null, 0],
+        ["sx", "Scale X", "scale/x", "0.05", "0", null, 1],
+        ["sy", "Scale Y", "scale/y", "0.05", "0", null, 1],
       ]) {
         const row = el("div", "vid-row");
         const head = el("div", "vid-head");
         const l = el("span"); l.textContent = label;
-        head.append(l, el("span"));
+        const tag = el("span");
+        if (key === "layer") tag.textContent = video.layer === 1000 ? "Top" : video.layer === 0 ? "Bottom" : "";
+        head.append(l, tag);
         const ctl = el("div", "vid-ctl");
         const inp = el("input", "vid-num");
-        inp.type = "number"; inp.step = step; if (min !== null) inp.min = min;
+        inp.type = "number"; inp.step = step; if (min !== null) inp.min = min; if (max !== null) inp.max = max;
         inp.value = String(key === "layer" ? video.layer : Number(video[key].toFixed(2)));
         inp.dataset.insp = "vid:" + key;
         inp.addEventListener("change", () => {
-          const n = key === "layer" ? parseInt(inp.value, 10) : parseFloat(inp.value);
-          if (Number.isFinite(n)) sendVideo(cid, prop, n, true);
+          const n = key === "layer" ? Math.max(0, Math.min(1000, parseInt(inp.value, 10))) : parseFloat(inp.value);
+          if (Number.isFinite(n)) {
+            if (key === "layer") { inp.value = String(n); tag.textContent = n === 1000 ? "Top" : n === 0 ? "Bottom" : ""; }
+            sendVideo(cid, prop, n, true);
+          }
         });
         ctl.append(inp, mkReset("Reset " + label, () => {
-          inp.value = String(defVal); sendVideo(cid, prop, defVal, true);
+          inp.value = String(defVal);
+          if (key === "layer") tag.textContent = "Top";
+          sendVideo(cid, prop, defVal, true);
         }));
         row.append(head, ctl); frag.append(row);
       }
@@ -2051,7 +2059,7 @@ function updateInspector(sel) {
         }));
         row.append(head, ctl); frag.append(row);
       }
-      const cropRow = el("div", "vid-row crop-row");
+      const cropRow = el("div", "vid-row");
       const cropHead = el("div", "vid-head");
       const cl = el("span"); cl.textContent = "Crop (Top / Bottom / Left / Right)";
       cropHead.append(cl, el("span"));
@@ -2110,6 +2118,7 @@ function updateInspector(sel) {
         inp.closest(".vid-row").querySelector(".vid-head span:last-child").textContent = pct + "%";
       } else if (k === "layer") {
         inp.value = String(video.layer);
+        inp.closest(".vid-row").querySelector(".vid-head span:last-child").textContent = video.layer === 1000 ? "Top" : video.layer === 0 ? "Bottom" : "";
       } else if (k.startsWith("crop")) {
         const idx = parseInt(k.slice(4), 10);
         inp.value = String(Number(((video.crop && video.crop[idx]) || 0).toFixed(1)));
@@ -2883,6 +2892,9 @@ def make_handler(hub, waveforms, login, mgr=None):
                         return
                     if not math.isfinite(video_val):
                         self._send(400, b"bad value")
+                        return
+                    if video_prop == "layer" and not 0 <= video_val <= 1000:
+                        self._send(400, b"layer must be 0 to 1000")
                         return
             try:
                 w.qlab.check_ready(deadline)
