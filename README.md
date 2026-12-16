@@ -108,6 +108,8 @@ Figure 53. QLab is a trademark of Figure 53.
 
 ## About this project
 
-Most of this was written by Claude (Anthropic's AI assistant, using Claude
-Code), including the code, the QLab OSC testing and this README. I described
-what I needed, tested it with QLab and gave feedback.
+This is a fork of [Frittenberger/WebRemoteForQLab](https://github.com/Frittenberger/WebRemoteForQLab)
+with added editing, inspector panels, hotkeys, Show/Audition mode support, and launcher scripts.
+
+Originally, most of the upstream project was written by Claude (Anthropic's AI assistant, using
+Claude Code), including the code, the QLab OSC testing and this README.
