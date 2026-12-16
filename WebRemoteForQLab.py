@@ -1095,7 +1095,7 @@ PAGE = r"""<!DOCTYPE html>
               border:1px solid var(--line); border-radius:6px; background:var(--bg); }
   .lvl-head { display:flex; justify-content:center; align-items:center; font-size:12px; color:var(--header); white-space:nowrap; }
   .lvl-val { font-size:11px; color:var(--text); font-variant-numeric:tabular-nums; white-space:nowrap; }
-  .lvl-item input[type=range] { writing-mode:vertical-lr; direction:rtl; width:28px; height:130px; margin:2px 0;
+  .lvl-item input[type=range] { writing-mode:vertical-lr; direction:rtl; width:28px; height:78px; margin:2px 0;
                                accent-color:var(--select); cursor:pointer; }
   .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
   .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
