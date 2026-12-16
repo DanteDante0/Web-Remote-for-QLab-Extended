@@ -1150,7 +1150,11 @@ PAGE = r"""<!DOCTYPE html>
   .meta-num:disabled, .meta-chk input:disabled { opacity:.5; cursor:not-allowed; }
   .vid-row input[type=range] { width:100%; accent-color:var(--select); cursor:pointer; }
   .lvl-item input:disabled, .vid-row input:disabled, .vid-reset:disabled { opacity:.5; cursor:not-allowed; }
-  .vid-grid { padding:6px 8px; display:flex; flex-wrap:wrap; gap:6px 10px; align-items:flex-end; }
+  .vid-grid { padding:6px 8px; display:flex; flex-wrap:wrap; gap:6px 8px; align-items:stretch; }
+  .vid-group { display:flex; flex-direction:column; gap:5px; padding:6px 8px; border:1px solid var(--line);
+               border-radius:6px; background:var(--bg); }
+  .vid-group-title { font-size:10px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; color:var(--dim); }
+  .vid-group-row { display:flex; flex-wrap:wrap; gap:6px 8px; align-items:flex-end; }
   .vid-row { display:flex; flex-direction:column; gap:2px; }
   .vid-head { display:flex; justify-content:space-between; gap:6px; font-size:11px; color:var(--header); font-variant-numeric:tabular-nums; white-space:nowrap; }
   .vid-head span:last-child { color:var(--text); }
@@ -1973,6 +1977,15 @@ function updateInspector(sel) {
         b.addEventListener("click", fn);
         return b;
       };
+      const mkGroup = (title) => {
+        const g = el("div", "vid-group");
+        const t = el("div", "vid-group-title"); t.textContent = title;
+        const r = el("div", "vid-group-row");
+        g.append(t, r);
+        frag.append(g);
+        return r;
+      };
+      const outGroup = mkGroup("Output");
       const opRow = el("div", "vid-row");
       const opHead = el("div", "vid-head");
       const opLbl = el("span"); opLbl.textContent = "Opacity";
@@ -2001,13 +2014,15 @@ function updateInspector(sel) {
       opCtl.append(opRng, mkReset("Reset opacity", () => {
         opRng.value = "100"; opVal.textContent = "100%"; sendVideo(cid, "opacity", 1, true);
       }));
-      opRow.append(opHead, opCtl); frag.append(opRow);
-      for (const [key, label, prop, step, min, max, defVal] of [
-        ["layer", "Layer", "layer", "1", "0", "1000", 1000],
-        ["tx", "Translate X", "translation/x", "10", null, null, 0],
-        ["ty", "Translate Y", "translation/y", "10", null, null, 0],
-        ["sx", "Scale X", "scale/x", "0.05", "0", null, 1],
-        ["sy", "Scale Y", "scale/y", "0.05", "0", null, 1],
+      opRow.append(opHead, opCtl); outGroup.append(opRow);
+
+      const posGroup = mkGroup("Position & Scale");
+      for (const [grp, key, label, prop, step, min, max, defVal] of [
+        [outGroup, "layer", "Layer", "layer", "1", "0", "1000", 1000],
+        [posGroup, "tx", "Translate X", "translation/x", "10", null, null, 0],
+        [posGroup, "ty", "Translate Y", "translation/y", "10", null, null, 0],
+        [posGroup, "sx", "Scale X", "scale/x", "0.05", "0", null, 1],
+        [posGroup, "sy", "Scale Y", "scale/y", "0.05", "0", null, 1],
       ]) {
         const row = el("div", "vid-row");
         const head = el("div", "vid-head");
@@ -2032,17 +2047,19 @@ function updateInspector(sel) {
           if (key === "layer") tag.textContent = "Top";
           sendVideo(cid, prop, defVal, true);
         }));
-        row.append(head, ctl); frag.append(row);
+        row.append(head, ctl); grp.append(row);
       }
+
+      const rotGroup = mkGroup("Rotation");
       const rotInputs = [];
       for (const [axis, label, prop] of [
-        ["rx", "Rotate X", "rotate/x"],
-        ["ry", "Rotate Y", "rotate/y"],
-        ["rz", "Rotate Z", "rotate/z"],
+        ["rx", "X (deg)", "rotate/x"],
+        ["ry", "Y (deg)", "rotate/y"],
+        ["rz", "Z (deg)", "rotate/z"],
       ]) {
         const row = el("div", "vid-row");
         const head = el("div", "vid-head");
-        const l = el("span"); l.textContent = label + " (deg)";
+        const l = el("span"); l.textContent = label;
         head.append(l, el("span"));
         const ctl = el("div", "vid-ctl");
         const inp = el("input", "vid-num");
@@ -2057,11 +2074,13 @@ function updateInspector(sel) {
           for (const ri of rotInputs) ri.value = "";
           sendVideo(cid, "resetRotation", 0, true);
         }));
-        row.append(head, ctl); frag.append(row);
+        row.append(head, ctl); rotGroup.append(row);
       }
+
+      const cropGroup = mkGroup("Crop");
       const cropRow = el("div", "vid-row");
       const cropHead = el("div", "vid-head");
-      const cl = el("span"); cl.textContent = "Crop (Top / Bottom / Left / Right)";
+      const cl = el("span"); cl.textContent = "Top / Bottom / Left / Right";
       cropHead.append(cl, el("span"));
       const cropBox = el("div", "vid-crop");
       const cropNames = ["top", "bottom", "left", "right"];
@@ -2081,7 +2100,7 @@ function updateInspector(sel) {
         for (const ci of cropInputs) ci.value = "0";
         post("/video/" + encodeURIComponent(cid) + "?prop=crop&top=0&bottom=0&left=0&right=0", "Video");
       }));
-      cropRow.append(cropHead, cropBox); frag.append(cropRow);
+      cropRow.append(cropHead, cropBox); cropGroup.append(cropRow);
       vg.replaceChildren(frag);
     } else vg.replaceChildren();
   }
