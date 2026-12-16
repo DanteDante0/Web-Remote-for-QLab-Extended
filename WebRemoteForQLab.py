@@ -1070,9 +1070,9 @@ PAGE = r"""<!DOCTYPE html>
   .notes .title, .wave .title { height:26px; padding:0 10px; display:flex; align-items:center; font-size:12px;
                   color:var(--header); border-bottom:1px solid var(--line); background:var(--raised);
                   text-transform:uppercase; letter-spacing:.6px; }
-  #notes { padding:8px 10px; min-height:60px; max-height:456px; overflow-y:auto; font-size:14px;   /* 20 lines */
+  #notes { padding:8px 10px; min-height:44px; max-height:148px; overflow-y:auto; font-size:14px;   /* ~6 lines, then scroll */
            line-height:22px; white-space:pre-wrap; overflow-wrap:anywhere; cursor:text; }
-  .notes-edit { width:100%; min-height:76px; box-sizing:border-box; border:1px solid var(--select); border-radius:4px;
+  .notes-edit { width:100%; min-height:60px; max-height:148px; box-sizing:border-box; border:1px solid var(--select); border-radius:4px;
                 background:var(--bg); color:var(--text); font:inherit; font-size:14px; line-height:22px;
                 padding:6px 8px; outline:none; resize:vertical; }
 
