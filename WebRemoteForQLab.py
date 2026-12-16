@@ -30,7 +30,7 @@ default, switched on per page load after a confirmation.
 
 Run it with Python 3.9 or newer (standard library only, no packages to install):
     python3 WebRemoteForQLab.py            # or ./WebRemoteForQLab.py
-The page http://127.0.0.1:8080 opens in the browser (use --host 0.0.0.0 to reach it from other devices).
+The page http://127.0.0.1:8888 opens in the browser (use --host 0.0.0.0 to reach it from other devices).
 """
 import sys
 
@@ -2731,7 +2731,7 @@ def main():
     ap = argparse.ArgumentParser(description="Web Remote for QLab (cue list, GO/PANIC, notes).")
     ap.add_argument("--host", default="127.0.0.1",
                     help="address the web page listens on (0.0.0.0 = whole network). Default 127.0.0.1")
-    ap.add_argument("--port", type=port_number, default=8080, help="web page port. Default 8080")
+    ap.add_argument("--port", type=port_number, default=8888, help="web page port. Default 8888")
     ap.add_argument("--qlab-host", default="127.0.0.1", help="QLab machine. Default 127.0.0.1")
     ap.add_argument("--qlab-port", type=port_number, default=53000, help="QLab OSC port. Default 53000")
     ap.add_argument("--passcode", default=None,
@@ -2752,9 +2752,9 @@ def main():
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
             sys.exit(f"Port {args.port} is already in use. Is the remote already running? "
-                     f"Otherwise choose another one, e.g. --port {args.port + 1 if args.port < 65535 else 8080}")
+                     f"Otherwise choose another one, e.g. --port {args.port + 1 if args.port < 65535 else 8888}")
         if e.errno == errno.EACCES:
-            sys.exit(f"macOS does not allow port {args.port}. Choose one above 1023, e.g. --port 8080")
+            sys.exit(f"macOS does not allow port {args.port}. Choose one above 1023, e.g. --port 8888")
         if e.errno == errno.EADDRNOTAVAIL or isinstance(e, socket.gaierror):
             sys.exit(f"{args.host} is not an address of this machine. Use --host 0.0.0.0 for the whole "
                      "network, or leave --host out. (The QLab machine is set with --qlab-host.)")
