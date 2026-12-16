@@ -521,7 +521,7 @@ class Poller(threading.Thread):
         if media["file"] and not (row["running"] or row["paused"]):
             elapsed = self.data(f"/cue_id/{cid}/actionElapsed") or 0   # e.g. loaded at a time (Seek)
         levels = None
-        if ctype in ("Audio", "Video"):
+        if ctype in ("Audio", "Video", "Fade"):
             addr = f"/cue_id/{cid}/sliderLevels/live" if (row["running"] or row["paused"]) else f"/cue_id/{cid}/sliderLevels"
             raw_levels = self.data(addr)
             if raw_levels is None and addr.endswith("/live"):
@@ -529,7 +529,7 @@ class Poller(threading.Thread):
             if isinstance(raw_levels, list) and raw_levels:
                 levels = [float(v) if isinstance(v, (int, float)) else None for v in raw_levels]
         video = None
-        if ctype in ("Video", "Camera", "Text"):
+        if ctype in ("Video", "Camera", "Text", "Fade"):
             opacity = self.data(f"/cue_id/{cid}/opacity")
             if opacity is not None:
                 video = {
