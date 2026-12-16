@@ -539,12 +539,24 @@ class Poller(threading.Thread):
                     "sx": float(self.data(f"/cue_id/{cid}/scale/x") or 1),
                     "sy": float(self.data(f"/cue_id/{cid}/scale/y") or 1),
                 }
+        script = None
+        if ctype == "Script":
+            src = self.data(f"/cue_id/{cid}/scriptSource")
+            script = {"source": src if isinstance(src, str) else ""}
+        network = None
+        if ctype == "Network":
+            patch = self.data(f"/cue_id/{cid}/patch")
+            msg = self.data(f"/cue_id/{cid}/customString")
+            network = {
+                "patch": int(patch) if isinstance(patch, (int, float)) else None,
+                "customString": msg if isinstance(msg, str) else "",
+            }
         return {"id": cid, "type": ctype, "number": row["number"], "name": row["name"],
                 "duration": row["duration"], "running": row["running"] and not row.get("wait"),
                 "paused": row["paused"], "elapsed": elapsed, "hasMedia": bool(media["file"]),
                 "mediaKey": media_key(media),
                 "start": media["start"], "end": media["end"], "rate": media["rate"],
-                "levels": levels, "video": video}
+                "levels": levels, "video": video, "script": script, "network": network}
 
     def media_of(self, cid):
         with self.media_lock:
@@ -955,7 +967,7 @@ PAGE = r"""<!DOCTYPE html>
   /* connection lost: the last known state stays visible, but grey and frozen, under a message */
   #list-box { position:relative; }
   .lost #list-box { min-height:190px; }
-  .lost #list, .lost #notes-panel, .lost #wave-panel, .lost #levels-panel, .lost #video-panel { filter:grayscale(1); opacity:.3; }
+  .lost #list, .lost #notes-panel, .lost #wave-panel, .lost #levels-panel, .lost #video-panel, .lost #script-panel, .lost #network-panel { filter:grayscale(1); opacity:.3; }
   .lost .icon { animation-play-state:paused !important; }
   #lost { display:none; position:absolute; inset:0; z-index:5; align-items:center; justify-content:center; }
   .lost #lost { display:flex; }
@@ -1117,6 +1129,15 @@ PAGE = r"""<!DOCTYPE html>
   .vid-reset { height:28px; padding:0 10px; border:1px solid var(--line); border-radius:4px; background:var(--raised);
                color:var(--text); font:inherit; font-size:12px; cursor:pointer; white-space:nowrap; }
   .vid-reset:active { filter:brightness(var(--press)); }
+  .insp-body { padding:8px 10px; display:flex; flex-direction:column; gap:8px; }
+  .script-edit { width:100%; min-height:90px; max-height:180px; box-sizing:border-box; border:1px solid var(--line); border-radius:4px;
+                 background:var(--bg); color:var(--text); font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
+                 padding:6px 8px; outline:none; resize:vertical; }
+  .script-edit:focus, .net-inp:focus { border-color:var(--select); }
+  .net-grid { padding:8px 10px; display:grid; grid-template-columns:100px minmax(0,1fr); gap:8px 12px; align-items:center; }
+  .net-inp { width:100%; height:28px; border:1px solid var(--line); border-radius:4px; background:var(--bg);
+             color:var(--text); font:inherit; font-size:13px; padding:0 8px; }
+  .script-edit:disabled, .net-inp:disabled { opacity:.5; cursor:not-allowed; }
   .wave .title { justify-content:space-between; gap:12px; }
   .wave .title > span:last-child { flex:none; }          /* the name gives way, never the time */
   #wave-name { min-width:0; overflow:hidden; white-space:pre; text-overflow:ellipsis; text-transform:none;
@@ -1200,6 +1221,17 @@ PAGE = r"""<!DOCTYPE html>
     <div class="title"><span>Video</span><span class="show-badge hidden" id="video-lock">SHOW MODE</span></div>
     <div class="vid-grid" id="video-grid"></div>
   </div>
+  <div class="insp hidden" id="script-panel">
+    <div class="title"><span>Script</span><span class="lvl-tools"><span class="show-badge hidden" id="script-lock">SHOW MODE</span><button type="button" class="lvl-add" id="script-compile">Save &amp; Compile</button></span></div>
+    <div class="insp-body"><textarea class="script-edit" id="script-src" spellcheck="false" autocapitalize="off" autocorrect="off"></textarea></div>
+  </div>
+  <div class="insp hidden" id="network-panel">
+    <div class="title"><span>Network</span><span class="show-badge hidden" id="network-lock">SHOW MODE</span></div>
+    <div class="net-grid">
+      <div class="vid-row"><div class="vid-head"><span>Patch</span></div><input type="number" class="net-inp" id="net-patch" min="1" max="64" step="1"></div>
+      <div class="vid-row"><div class="vid-head"><span>Custom Message</span></div><input type="text" class="net-inp" id="net-msg" spellcheck="false" autocapitalize="off" autocorrect="off"></div>
+    </div>
+  </div>
   <div class="toolbar">
     <div id="seek-ask" class="hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
       selected cue to that position, even while it is playing.
@@ -1207,6 +1239,8 @@ PAGE = r"""<!DOCTYPE html>
     <div class="tbtn" id="t-notes">Notes</div>
     <div class="tbtn" id="t-wave">Waveform</div>
     <div class="tbtn" id="t-levels">Levels</div>
+    <div class="tbtn" id="t-script">Script</div>
+    <div class="tbtn" id="t-network">Network</div>
     <div class="tbtn seek" id="t-seek">Seek</div>
     <div class="spacer"></div>
     <div class="tbtn" id="t-theme"></div>
@@ -1766,13 +1800,20 @@ function sendVideo(cid, prop, val, force) {
 function updateInspector(sel) {
   const lp = document.getElementById("levels-panel"), lg = document.getElementById("levels-grid");
   const vp = document.getElementById("video-panel"), vg = document.getElementById("video-grid");
+  const sp = document.getElementById("script-panel"), np = document.getElementById("network-panel");
   const locked = readOnly || showMode;
   document.getElementById("levels-lock").classList.toggle("hidden", !showMode);
   document.getElementById("video-lock").classList.toggle("hidden", !showMode);
+  document.getElementById("script-lock").classList.toggle("hidden", !showMode);
+  document.getElementById("network-lock").classList.toggle("hidden", !showMode);
   const levels = sel && Array.isArray(sel.levels) && sel.levels.length ? sel.levels : null;
   const video = sel && sel.video ? sel.video : null;
+  const script = sel && sel.script ? sel.script : null;
+  const network = sel && sel.network ? sel.network : null;
   lp.classList.toggle("hidden", !levels || !view.levels);
   vp.classList.toggle("hidden", !video);
+  sp.classList.toggle("hidden", !script || !view.script);
+  np.classList.toggle("hidden", !network || !view.network);
   const cid = sel ? sel.id : null;
   const rebuild = cid !== inspCueId || (levels ? levels.length : 0) !== inspLevelCount || !!video !== inspHasVideo;
   if (rebuild) {
@@ -1907,7 +1948,47 @@ function updateInspector(sel) {
       }
     }
   }
+  const scrEl = document.getElementById("script-src"), scrBtn = document.getElementById("script-compile");
+  scrEl.disabled = locked; scrBtn.disabled = locked;
+  if (script && document.activeElement !== scrEl) scrEl.value = script.source || "";
+  const netPatch = document.getElementById("net-patch"), netMsg = document.getElementById("net-msg");
+  netPatch.disabled = locked; netMsg.disabled = locked;
+  if (network) {
+    if (document.activeElement !== netPatch) netPatch.value = network.patch === null ? "" : String(network.patch);
+    if (document.activeElement !== netMsg) netMsg.value = network.customString || "";
+  }
 }
+
+document.getElementById("script-compile").addEventListener("click", () => {
+  if (!canEditShow()) return;
+  const cid = inspCueId || qlabSel[0];
+  if (!cid) return;
+  post("/script/" + encodeURIComponent(cid) + "?compile=1&source=" + encodeURIComponent(document.getElementById("script-src").value), "Script");
+});
+document.getElementById("script-src").addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
+    ev.preventDefault(); ev.stopPropagation();
+    document.getElementById("script-compile").click();
+  }
+});
+document.getElementById("net-patch").addEventListener("change", () => {
+  if (!canEditShow()) return;
+  const cid = inspCueId || qlabSel[0];
+  const p = parseInt(document.getElementById("net-patch").value, 10);
+  if (cid && Number.isInteger(p) && p >= 1 && p <= 64) {
+    post("/network/" + encodeURIComponent(cid) + "?patch=" + p, "Network");
+  }
+});
+document.getElementById("net-msg").addEventListener("change", () => {
+  if (!canEditShow()) return;
+  const cid = inspCueId || qlabSel[0];
+  if (cid) {
+    post("/network/" + encodeURIComponent(cid) + "?customString=" + encodeURIComponent(document.getElementById("net-msg").value), "Network");
+  }
+});
+document.getElementById("net-msg").addEventListener("keydown", ev => {
+  if (ev.key === "Enter") { ev.preventDefault(); ev.stopPropagation(); document.getElementById("net-msg").blur(); }
+});
 
 // ---------------------------------------------------------------- waveform
 let wSel = null, wRecvAt = 0;          // last selected-cue info and when it arrived
@@ -2044,7 +2125,7 @@ document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
 // sun and moon, divided by a diagonal line
 document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
 let waveColors = {};                  // the canvas cannot use CSS variables itself
-const view = Object.assign({notes: false, wave: true, levels: true, scale: 1, theme: null},
+const view = Object.assign({notes: false, wave: true, levels: true, script: true, network: true, scale: 1, theme: null},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
 const MAX_WIDTH = 1000, WIDE = 900;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
@@ -2061,6 +2142,8 @@ function applyView() {
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
   document.getElementById("t-levels").classList.toggle("on", view.levels);
+  document.getElementById("t-script").classList.toggle("on", view.script);
+  document.getElementById("t-network").classList.toggle("on", view.network);
   if (lastState) updateInspector(lastState.sel);
   document.getElementById("t-scale").textContent = Math.round(view.scale * 100) + "%";
   document.documentElement.classList.toggle("light", isLight());
@@ -2083,6 +2166,8 @@ function onTap(id, fn) { document.getElementById(id).addEventListener("click", f
 onTap("t-notes", () => { view.notes = !view.notes; applyView(); });
 onTap("t-wave", () => { view.wave = !view.wave; applyView(); });
 onTap("t-levels", () => { view.levels = !view.levels; applyView(); });
+onTap("t-script", () => { view.script = !view.script; applyView(); });
+onTap("t-network", () => { view.network = !view.network; applyView(); });
 document.getElementById("notes").addEventListener("dblclick", () => {
   if (editingNotes || lost !== null || !canEditShow()) return;
   const cid = (lastState && lastState.sel && lastState.sel.id) || qlabSel[0];
@@ -2301,6 +2386,27 @@ EDIT_FIELDS = {"name", "number", "duration", "preWait", "postWait", "notes"}
 VIDEO_PROPS = {"opacity", "translation/x", "translation/y", "scale/x", "scale/y", "rotate/z", "resetRotation"}
 
 
+def set_script_source(qlab, cid, source):
+    """Set and compile a Script cue via AppleScript when QLab is local."""
+    if qlab.host not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("Script editing requires QLab on the same Mac")
+    script = (
+        'on run argv\n'
+        '  set cid to item 1 of argv\n'
+        '  set src to item 2 of argv\n'
+        '  tell application id "com.figure53.QLab.5" to tell front workspace\n'
+        '    set c to cue id cid\n'
+        '    set script source of c to src\n'
+        '    compile c\n'
+        '  end tell\n'
+        'end run\n'
+    )
+    res = subprocess.run(["osascript", "-", cid, source], input=script, text=True,
+                         capture_output=True, timeout=5)
+    if res.returncode != 0:
+        raise ValueError((res.stderr or "AppleScript error").strip())
+
+
 def edit_cue(qlab, poller, cid, field, value):
     """Update a single editable cue field in QLab and mark it for immediate refresh."""
     qlab.send(f"/cue_id/{cid}/{field}", value)
@@ -2405,7 +2511,7 @@ def make_handler(hub, waveforms, login, mgr=None):
         def _parse(self):
             """(path, last part of the path, query parameters)"""
             url = urlsplit(self.path)
-            query = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            query = {k: v[-1] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
             return url.path, url.path.rsplit("/", 1)[-1], query
 
         def _login(self):
@@ -2475,7 +2581,7 @@ def make_handler(hub, waveforms, login, mgr=None):
                 self._send(401, b"log in first")
                 return
             action = path[:-len(name)] if name else path
-            if action not in ("/seek/", "/select/", "/cmd/", "/list/", "/edit/", "/level/", "/video/") or (
+            if action not in ("/seek/", "/select/", "/cmd/", "/list/", "/edit/", "/level/", "/video/", "/script/", "/network/") or (
                     action == "/cmd/" and name not in COMMANDS and name != "cycle_continue"):
                 self._send(404, b"not found")
                 return
@@ -2537,6 +2643,28 @@ def make_handler(hub, waveforms, login, mgr=None):
                     if not math.isfinite(level_db):
                         self._send(400, b"bad db")
                         return
+            script_compile = False
+            script_src = None
+            if action == "/script/":
+                script_compile = query.get("compile") == "1"
+                if "source" in query or not script_compile:
+                    script_src = query.get("source", "")
+            net_patch, net_msg = None, None
+            if action == "/network/":
+                if "patch" in query:
+                    try:
+                        net_patch = int(query["patch"])
+                    except ValueError:
+                        self._send(400, b"bad patch")
+                        return
+                    if not 1 <= net_patch <= 64:
+                        self._send(400, b"bad patch")
+                        return
+                if "customString" in query:
+                    net_msg = query["customString"]
+                if net_patch is None and net_msg is None:
+                    self._send(400, b"bad network edit")
+                    return
             video_prop, video_val = query.get("prop", ""), None
             if action == "/video/":
                 if video_prop not in VIDEO_PROPS:
@@ -2556,7 +2684,8 @@ def make_handler(hub, waveforms, login, mgr=None):
                 if not w.qlab.can_control:
                     self._send(403, b"QLab only allows viewing")
                     return
-                if action in ("/edit/", "/level/", "/video/") or (action == "/cmd/" and name == "cycle_continue"):
+                if action in ("/edit/", "/level/", "/video/", "/script/", "/network/") or (
+                        action == "/cmd/" and name == "cycle_continue"):
                     if (w.qlab.request("/showMode") or {}).get("data") is True:
                         self._send(403, b"QLab is in Show Mode")
                         return
@@ -2583,6 +2712,16 @@ def make_handler(hub, waveforms, login, mgr=None):
                         w.qlab.send(f"/cue_id/{name}/resetRotation")
                     else:
                         w.qlab.send(f"/cue_id/{name}/{video_prop}", video_val)
+                elif action == "/script/":
+                    if script_src is not None:
+                        set_script_source(w.qlab, name, script_src)
+                    elif script_compile:
+                        w.qlab.send(f"/cue_id/{name}/compileSource")
+                elif action == "/network/":
+                    if net_patch is not None:
+                        w.qlab.send(f"/cue_id/{name}/patch", net_patch)
+                    if net_msg is not None:
+                        w.qlab.send(f"/cue_id/{name}/customString", net_msg)
                 elif name == "cycle_continue":
                     cycle_continue_mode(w.qlab, w.poller)
                 elif name == "go":
@@ -2597,7 +2736,9 @@ def make_handler(hub, waveforms, login, mgr=None):
                 self._send(503, b"QLab is not answering")
             except PasscodeError as e:
                 self._send(403, str(e).encode("utf-8"))
-            except (OSError, ConnectionError, ValueError):
+            except ValueError as e:
+                self._send(400, str(e).encode("utf-8"))
+            except (OSError, ConnectionError):
                 self._send(502, b"QLab not reachable")
 
     return Handler
