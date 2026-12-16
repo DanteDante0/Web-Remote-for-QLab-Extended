@@ -1,4 +1,4 @@
-# Web Remote for QLab
+# Web Remote for QLab Extended
 
 A browser remote for QLab 5. It runs on the Mac that runs QLab and serves a web
 page. You can open it on any device with a modern browser: the same Mac, another
