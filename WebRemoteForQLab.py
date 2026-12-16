@@ -1281,9 +1281,11 @@ PAGE = r"""<!DOCTYPE html>
     <div id="seek-ask" class="hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
       selected cue to that position, even while it is playing.
       <div class="buttons-row"><div class="tbtn" id="seek-no">Cancel</div><div class="tbtn" id="seek-yes">Enable Seek</div></div></div>
+    <div class="tbtn" id="t-all">All</div>
     <div class="tbtn" id="t-notes">Notes</div>
     <div class="tbtn" id="t-wave">Waveform</div>
     <div class="tbtn" id="t-levels">Levels</div>
+    <div class="tbtn" id="t-video">Video</div>
     <div class="tbtn" id="t-script">Script</div>
     <div class="tbtn" id="t-network">Network</div>
     <div class="tbtn seek" id="t-seek">Seek</div>
@@ -1860,7 +1862,7 @@ function updateInspector(sel) {
   const stopTarget = sel && typeof sel.stopTargetWhenDone === "boolean" ? sel.stopTargetWhenDone : null;
   const showLevelsPanel = (levels || playback || stopTarget !== null) && view.levels;
   lp.classList.toggle("hidden", !showLevelsPanel);
-  vp.classList.toggle("hidden", !video);
+  vp.classList.toggle("hidden", !video || !view.video);
   sp.classList.toggle("hidden", !script || !view.script);
   np.classList.toggle("hidden", !network || !view.network);
   const cid = sel ? sel.id : null;
@@ -2355,7 +2357,8 @@ document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
 // sun and moon, divided by a diagonal line
 document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
 let waveColors = {};                  // the canvas cannot use CSS variables itself
-const view = Object.assign({notes: false, wave: true, levels: true, script: true, network: true, scale: 1, theme: null},
+const PANEL_KEYS = ["notes", "wave", "levels", "video", "script", "network"];
+const view = Object.assign({notes: false, wave: true, levels: true, video: true, script: true, network: true, scale: 1, theme: null},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
 const MAX_WIDTH = 1000, WIDE = 900;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
@@ -2369,9 +2372,11 @@ function applyView() {
   app.style.maxWidth = (MAX_WIDTH / view.scale) + "px";      // keep filling the screen width
   document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
+  document.getElementById("t-all").classList.toggle("on", PANEL_KEYS.every(k => view[k]));
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
   document.getElementById("t-levels").classList.toggle("on", view.levels);
+  document.getElementById("t-video").classList.toggle("on", view.video);
   document.getElementById("t-script").classList.toggle("on", view.script);
   document.getElementById("t-network").classList.toggle("on", view.network);
   if (lastState) updateInspector(lastState.sel);
@@ -2393,9 +2398,11 @@ function applyWidth() {
 }
 window.addEventListener("resize", applyWidth);
 function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
+onTap("t-all", () => { const next = !PANEL_KEYS.every(k => view[k]); for (const k of PANEL_KEYS) view[k] = next; applyView(); });
 onTap("t-notes", () => { view.notes = !view.notes; applyView(); });
 onTap("t-wave", () => { view.wave = !view.wave; applyView(); });
 onTap("t-levels", () => { view.levels = !view.levels; applyView(); });
+onTap("t-video", () => { view.video = !view.video; applyView(); });
 onTap("t-script", () => { view.script = !view.script; applyView(); });
 onTap("t-network", () => { view.network = !view.network; applyView(); });
 document.getElementById("notes").addEventListener("dblclick", () => {

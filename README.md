@@ -65,9 +65,10 @@ and so on), the terminal says what it is.
   Choosing a cue list also switches it in QLab.
 - Seek: when switched on, tapping the waveform jumps the selected cue to that
   position, even while it is playing. Be careful with this during a show.
-- The bar at the bottom also shows or hides notes, waveform, and audio levels, switches between
-  dark and light mode and changes the page size. Notes start hidden by default; Audio Levels start
-  shown by default. On a wide page or at a smaller size, pre-wait and post-wait get their own columns.
+- The bar at the bottom also shows or hides notes, waveform, audio levels, video, script, and
+  network panels (with an **All** toggle), switches between dark and light mode, and changes the
+  page size. Notes start hidden by default; the other panels start shown by default. On a wide
+  page or at a smaller size, pre-wait and post-wait get their own columns.
 - Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection, `v` = Preview selected cue,
   `c` = cycle continue/follow mode.
 - **Inline editing:** Double-click a cue's **number**, **name**, **duration**, **pre-wait**,
