@@ -5,9 +5,13 @@ page. You can open it on any device with a modern browser: the same Mac, another
 computer, a tablet or a phone on the same network. Nothing has to be installed
 on that device, and the page adapts to its screen size.
 
-It shows the active cue list with running times, the selected cue's notes and
-its waveform, and has buttons for GO, STOP (selected cue), PANIC and
-previous/next.
+This fork of [Frittenberger/WebRemoteForQLab](https://github.com/Frittenberger/WebRemoteForQLab)
+adds many quality-of-life improvements and live editing features:
+- **Transport & hotkeys:** Audition-aware `GO`, `p` (pause), `v` (preview), `c` (cycle follow mode), and `f` (toggle flag)
+- **Inline cue & notes editing:** Double-click number, name, duration, pre/post-wait, or notes (automatically locked in QLab **Show Mode**)
+- **Cue list upgrades:** Full-row highlighting for all 20 QLab 5 colors, left-gutter flag icons, and an **Expand Cuelist** toggle with page autoscroll
+- **Inspector panels:** Vertical **Audio Levels** faders (matching QLab's dB limits) with Play Count, Infinite Loop, Rate, Preserve Pitch, and Fade **Stop Target When Done**; categorized **Video** controls (Opacity, Layer 0–1000, Translate, Scale with Lock Scale, Rotate X/Y/Z, 4-way Crop, and `↺` resets); plus **Script** and **Network** cue editors
+- **Server & launcher QoL:** Top-bar LAN URL with live-editable port, auto-port-shift on conflict, **Quit** button with confirmation, and `Start.command` / `Stop.command` scripts
 
 <img src="docs/screenshot-v2.jpg" alt="Cue list with full-row colors and flag icons, scrollable notes, waveform, vertical audio levels, video controls, Expand Cuelist, and network address/port with Quit" width="600">
 
@@ -57,42 +61,38 @@ what it is.
 
 ## Usage
 
-- Tap a cue to select it. GO then starts this cue, as in QLab.
-- STOP stops the selected cue. After GO, that is already the next one, so tap the
-  playing cue first. Select the next cue again before the next GO.
-- Tap the arrow next to a group's name to fold or unfold it. This does not change
-  anything in QLab.
-- **Cue list view:** Colored cues highlight the entire row (all 20 QLab 5 cue colors), flagged
-  cues show an amber flag icon in the left gutter, and **Expand Cuelist** (top right of the list)
-  toggles between a compact scrollable list and the full cue list (autoscrolling the page as the
-  playhead moves).
-- If several workspaces or cue lists are open, choose one in the menus at the top.
-  Choosing a cue list also switches it in QLab.
-- Seek: when switched on, tapping the waveform jumps the selected cue to that
-  position, even while it is playing. Be careful with this during a show.
-- The bar at the bottom also shows or hides notes, waveform, audio levels, video, script, and
-  network panels (with an **All** toggle), switches between dark and light mode, and changes the
-  page size. Notes start hidden by default; the other panels start shown by default. On a wide
-  page or at a smaller size, pre-wait and post-wait get their own columns.
-- Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection, `p` = toggle pause on selected cue,
-  `v` = Preview selected cue, `c` = cycle continue/follow mode, `f` = toggle flag on selected cue.
-- **Inline editing:** Double-click a cue's **number**, **name**, **duration**, **pre-wait**,
-  **post-wait**, or **Notes** to edit (press Enter, or ⌘+Enter / Ctrl+Enter in Notes, or click
-  outside to save; Esc cancels). Editing is automatically locked when QLab is in **Show Mode**.
-- **Audio Levels, Video, Script & Network panels:**
-  - **Audio Levels** (Audio, Video, and Fade cues): vertical faders defaulting to Master + Ch 1/2
-    (with `+ Ch…` to reveal more channels, matching QLab's workspace volume limits), plus
-    **Play Count**, **Infinite Loop**, **Rate**, **Preserve Pitch**, and **Stop Target When Done**
-    (for Fade cues).
-  - **Video** (Video, Camera, Text, and Fade cues): **Output** (Opacity, Layer 0–1000),
-    **Position & Scale** (Translate X/Y, Scale X/Y with **Lock Scale**), **Rotation** (X/Y/Z),
-    and **Crop** (Top/Bottom/Left/Right), each with `↺` reset buttons.
-  - **Script & Network:** Edit and compile Script cues (locally via AppleScript), and edit Network
-    cue **Patch** and **Custom Message**, with toolbar toggles for **Script** and **Network**.
-- **Network address, live port & Quit:** The top bar next to Workspace shows the URL for other
-  devices/browsers; click the port number to change it live, or click **Quit** (with confirmation)
-  to stop the server.
-- **Audition mode:** `GO` automatically uses QLab's Audition GO when **Always Audition** is enabled.
+### Cue List & Navigation
+- Tap a cue to select it. **GO** starts the selected cue (and automatically uses QLab's Audition GO when **Always Audition** is enabled).
+- **STOP** stops the selected cue. After GO, the playhead advances to the next cue, so tap the playing cue first if you want to stop it, then reselect the next cue before the next GO.
+- Tap the arrow next to a group's name to fold or unfold it (local to the browser; changes nothing in QLab).
+- If several workspaces or cue lists are open, choose one in the menus at the top. Choosing a cue list also switches it in QLab.
+- Colored cues highlight the entire row (all 20 QLab 5 cue colors), and flagged cues show an amber flag icon in the left gutter.
+- Click **Expand Cuelist** (top right of the list) to toggle between a compact scrollable list and the full cue list (autoscrolling the page as the playhead moves).
+
+### Keyboard Shortcuts
+- **Space:** GO
+- **Esc:** PANIC
+- **Up / Down:** Move selection
+- **`p`:** Toggle pause on the selected cue
+- **`v`:** Preview the selected cue
+- **`c`:** Cycle continue / follow mode (`none` → `auto-continue` → `auto-follow`)
+- **`f`:** Toggle flag on the selected cue
+
+### Inline Editing & Show Mode
+- Double-click a cue's **number**, **name**, **duration**, **pre-wait**, **post-wait**, or **Notes** to edit inline.
+- Press **Enter** (or **⌘+Enter** / **Ctrl+Enter** in Notes) or click outside to save; press **Esc** to cancel.
+- Editing (`c`, `f`, inline edits, and inspector controls) is automatically locked when QLab is in **Show Mode**.
+
+### Inspector Panels
+- **Audio Levels** (Audio, Video, and Fade cues): Vertical faders defaulting to Master + Ch 1/2 (use `+ Ch…` to reveal more channels, matching QLab's workspace volume limits), plus **Play Count**, **Infinite Loop**, **Rate**, **Preserve Pitch**, and **Stop Target When Done** (for Fade cues).
+- **Video** (Video, Camera, Text, and Fade cues): Organized into **Output** (Opacity, Layer `0–1000`), **Position & Scale** (Translate X/Y, Scale X/Y with **Lock Scale**), **Rotation** (X/Y/Z), and **Crop** (Top/Bottom/Left/Right), each with `↺` reset buttons.
+- **Script & Network:** Edit and compile Script cues (locally via AppleScript), and edit Network cue **Patch** and **Custom Message**.
+
+### Toolbar, Seek & Server Controls
+- **Panel toggles:** Show or hide **Notes**, **Waveform**, **Levels**, **Video**, **Script**, and **Network** (or use **All** to toggle all panels at once). Notes start hidden by default; the other panels start shown by default.
+- **Display:** Switch between dark and light mode, or adjust page zoom (`A−` / `A+`). On wide screens or smaller zoom, pre-wait and post-wait get their own columns.
+- **Seek:** When switched on, tapping the waveform jumps the selected cue to that position, even while playing. Be careful with this during a show.
+- **Network address, live port & Quit:** The top bar next to Workspace shows the URL for other devices/browsers; click the port number to change it live, or click **Quit** (with confirmation) to stop the server.
 
 If the connection is lost, the cue list turns grey. Cues may still be running in
 QLab. Anything you press in the meantime is not carried out later. Once the
