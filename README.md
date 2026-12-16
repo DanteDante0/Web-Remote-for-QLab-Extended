@@ -69,8 +69,8 @@ and so on), the terminal says what it is.
   network panels (with an **All** toggle), switches between dark and light mode, and changes the
   page size. Notes start hidden by default; the other panels start shown by default. On a wide
   page or at a smaller size, pre-wait and post-wait get their own columns.
-- Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection, `v` = Preview selected cue,
-  `c` = cycle continue/follow mode, `f` = toggle flag on selected cue.
+- Keyboard: Space = GO, Esc = PANIC, Up/Down = move the selection, `p` = toggle pause on selected cue,
+  `v` = Preview selected cue, `c` = cycle continue/follow mode, `f` = toggle flag on selected cue.
 - **Inline editing:** Double-click a cue's **number**, **name**, **duration**, **pre-wait**,
   **post-wait**, or **Notes** to edit (press Enter, or ⌘+Enter / Ctrl+Enter in Notes, or click
   outside to save; Esc cancels). Editing is automatically locked when QLab is in **Show Mode**.

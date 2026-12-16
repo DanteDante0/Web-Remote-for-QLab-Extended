@@ -84,6 +84,7 @@ COMMANDS = {
     "next": "/playhead/next",
     "preview": "/cue/selected/preview",
     "toggle_flag": "/cue/selected/flagged/toggle",
+    "toggle_pause": "/cue/selected/togglePause",
 }
 
 
@@ -1258,7 +1259,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="btn" id="next">&#9654;</div>
   </div>
   <div id="toast" class="hidden"></div>
-  <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div class="info-right"><div id="total"></div><button type="button" class="list-exp" id="t-expand" title="Expand full cue list">Expand</button></div></div>
+  <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div class="info-right"><div id="total"></div><button type="button" class="list-exp" id="t-expand" title="Expand full cue list">Expand Cuelist</button></div></div>
   <div id="readonly">View only: QLab does not allow this remote to control the show. Start it with another passcode.</div>
   <div id="list-box">
   <div class="list" id="list">
@@ -2419,7 +2420,7 @@ function applyView() {
   document.getElementById("list").classList.toggle("expanded", !!view.expandList);
   const expBtn = document.getElementById("t-expand");
   expBtn.classList.toggle("on", !!view.expandList);
-  expBtn.textContent = view.expandList ? "Collapse" : "Expand";
+  expBtn.textContent = view.expandList ? "Collapse Cuelist" : "Expand Cuelist";
   document.getElementById("t-all").classList.toggle("on", PANEL_KEYS.every(k => view[k]));
   document.getElementById("t-notes").classList.toggle("on", view.notes);
   document.getElementById("t-wave").classList.toggle("on", view.wave);
@@ -2662,6 +2663,9 @@ document.addEventListener("keydown", ev => {
   } else if (ev.key === "f" || ev.key === "F") {
     ev.preventDefault();
     if (!ev.repeat && canEditShow()) fire("toggle_flag");
+  } else if (ev.key === "p" || ev.key === "P") {
+    ev.preventDefault();
+    if (!ev.repeat) fire("toggle_pause");
   }
 });
 </script>
