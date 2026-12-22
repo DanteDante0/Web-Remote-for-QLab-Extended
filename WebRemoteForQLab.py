@@ -315,7 +315,7 @@ def flatten(cues, out, parent=None):
 
 EMPTY_STATE = {"connected": False, "loading": False, "error": "", "playheadId": None, "selectedIds": [], "notes": "",
                "rows": [], "sel": None, "lists": [], "listId": None, "readOnly": False, "showMode": False,
-               "minDb": -60.0, "maxDb": 12.0}
+               "minDb": -60.0, "maxDb": 12.0, "isCart": False, "cartRows": 0, "cartCols": 0}
 
 
 def media_key(media):
@@ -342,6 +342,12 @@ class Poller(threading.Thread):
         self.dirty_static = set()
         self.audio_range = None
         self.sweeps = 0
+        self.pinned_cart_id = None
+        self.last_qlab_list_id = None
+
+    def set_viewed_list(self, lid, is_cart):
+        with self.state_lock:
+            self.pinned_cart_id = lid if is_cart else None
 
     def invalidate_static(self, cid):
         with self.state_lock:
@@ -363,9 +369,30 @@ class Poller(threading.Thread):
             lists = self.data("/cueLists")
             if lists is None:
                 raise ConnectionError("no reply from QLab")
-        # GO acts on the list that is open in QLab, so that is the one to show
+        # GO acts on the list that is open in QLab, so that is the one to show.
+        # QLab's /currentCueListID does not always switch to a Cart over OSC, so when the user
+        # picks a Cart in the web remote we pin it here until they pick another list/cart or
+        # change the active list directly in QLab.
         current = self.data("/currentCueListID")
-        shown = next((l for l in lists if l["uniqueID"] == current), lists[0] if lists else None)
+        with self.state_lock:
+            if self.last_qlab_list_id is not None and current != self.last_qlab_list_id:
+                self.pinned_cart_id = None
+            self.last_qlab_list_id = current
+            pinned = self.pinned_cart_id
+        if pinned and not any(l["uniqueID"] == pinned for l in lists):
+            pinned = None
+            with self.state_lock:
+                self.pinned_cart_id = None
+        target_id = pinned or current
+        shown = next((l for l in lists if l["uniqueID"] == target_id), lists[0] if lists else None)
+        is_cart = bool(shown and shown.get("type") == "Cart")
+        cart_rows = 0
+        cart_cols = 0
+        if is_cart:
+            cr = self.data(f"/cue_id/{shown['uniqueID']}/cartRows")
+            cc = self.data(f"/cue_id/{shown['uniqueID']}/cartColumns")
+            cart_rows = int(cr) if isinstance(cr, (int, float)) and cr > 0 else 2
+            cart_cols = int(cc) if isinstance(cc, (int, float)) and cc > 0 else 4
         cues = flatten(shown.get("cues") or [], []) if shown else []
         # one query tells which cues to ask for their times, so long lists stay fast
         active = self.data("/runningOrPausedCues/uniqueIDs")
@@ -388,6 +415,7 @@ class Poller(threading.Thread):
                     "continueMode": self.data(f"/cue_id/{cid}/continueMode"),   # 1 auto-continue, 2 auto-follow
                     "preWait": self.data(f"/cue_id/{cid}/preWait") or 0,
                     "postWait": self.data(f"/cue_id/{cid}/postWait") or 0,
+                    "cartPos": (c.get("cartPosition") or self.data(f"/cue_id/{cid}/cartPosition")) if is_cart else None,
                 }
                 self.fetch_media(cid, c.get("type", ""))
             media = self.media_of(cid) or {}
@@ -429,6 +457,7 @@ class Poller(threading.Thread):
                 "hasMedia": bool(media.get("file")),
                 "mediaKey": media_key(media),
                 "start": media.get("start", 0), "end": media.get("end", 0), "rate": media.get("rate", 1),
+                "cartPos": st.get("cartPos") if is_cart else None,
             })
 
         playhead_id = self.data("/cue/playhead/uniqueID")           # standby cue, by ID
@@ -447,10 +476,12 @@ class Poller(threading.Thread):
         with self.state_lock:
             self.read_at = read_at
             self.state = {"lists": [{"id": l["uniqueID"], "name": l.get("listName") or l.get("name") or "",
+                                     "type": l.get("type") or "Cue List",
                                      "active": bool(active) and any(c["uniqueID"] in active for c in
                                                                     flatten(l.get("cues") or [], []))}
                                     for l in lists],
                           "listId": shown["uniqueID"] if shown else None,
+                          "isCart": is_cart, "cartRows": cart_rows, "cartCols": cart_cols,
                           "readOnly": not self.qlab.can_control, "showMode": show_mode,
                           "minDb": self.audio_range[0], "maxDb": self.audio_range[1],
                           "connected": True, "loading": False, "error": "",
@@ -1076,6 +1107,33 @@ PAGE = r"""<!DOCTYPE html>
   .head .c-auto { padding:0; }
   .c-auto svg { position:relative; }
   .c-auto .bar { position:absolute; left:0; top:3px; bottom:3px; width:0; background:var(--wait-bar); border-radius:3px; }
+  /* Cue Cart grid */
+  #list.is-cart .cols.head { display:none; }
+  #list.is-cart #rows { display:grid; grid-template-columns:repeat(var(--cart-cols, 4), minmax(0, 1fr));
+                         grid-template-rows:repeat(var(--cart-rows, 2), minmax(92px, auto));
+                         gap:8px; padding:8px; box-sizing:border-box; }
+  .cart-tile { position:relative; display:flex; flex-direction:column; justify-content:space-between;
+               min-height:88px; padding:8px 10px; border-radius:8px; background:var(--row-b);
+               border:2px solid transparent; box-sizing:border-box; cursor:pointer; user-select:none;
+               overflow:hidden; transition:border-color 80ms, filter 80ms; }
+  .cart-tile:hover { filter:brightness(1.06); }
+  .cart-tile.selected { border-color:var(--select); }
+  .cart-tile.running { border-color:var(--green); }
+  .cart-tile.paused { border-color:var(--yellow); }
+  .cart-tile.panicking { border-color:var(--red, #e5534b); }
+  .cart-tile.disarmed { opacity:0.5; }
+  .cart-tile .ct-bar { position:absolute; left:0; top:0; bottom:0; width:0; background:var(--bar); pointer-events:none; }
+  .cart-tile .ct-top { position:relative; display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; }
+  .cart-tile .ct-meta { display:flex; align-items:center; gap:5px; min-width:0; }
+  .cart-tile .ct-num { font-variant-numeric:tabular-nums; opacity:0.85; font-weight:600; }
+  .cart-tile .ct-name { position:relative; font-size:14px; font-weight:500; line-height:1.25; margin:4px 0;
+                        display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; word-break:break-word; }
+  .cart-tile .ct-foot { position:relative; display:flex; align-items:center; justify-content:space-between; gap:6px;
+                        font-size:12px; font-variant-numeric:tabular-nums; opacity:0.9; }
+  .cart-tile .ct-go { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px;
+                      border-radius:4px; border:1px solid rgba(255,255,255,0.18); background:rgba(0,0,0,0.22);
+                      color:inherit; cursor:pointer; padding:0; flex-shrink:0; }
+  .cart-tile .ct-go:hover { background:var(--green); border-color:var(--green); color:#fff; }
   .inline-edit { width:100%; height:19px; box-sizing:border-box; border:1px solid var(--select); border-radius:3px;
                  background:var(--bg); color:var(--text); font:inherit; padding:0 4px; outline:none; }
   .c-num .inline-edit { text-align:center; }
@@ -1540,7 +1598,14 @@ function renderMenus(st) {
   wsMenu.update(list, st.workspaceId, st.workspace || (choice ? "Choose workspace" : ""), choice);
   const lists = st.lists || [];
   if (st.listId !== listId) { listId = st.listId; pendingAt = 0; focusId = null; document.getElementById("list").scrollTop = 0; }
-  listMenu.update(lists, listId, lists.length ? (lists.find(l => l.id === listId) || {}).name || "Untitled" : "", lists.length > 1);
+  const isCart = !!st.isCart;
+  const listTitle = document.querySelector("#list-menu .menu-title");
+  if (listTitle) listTitle.textContent = isCart ? "Cue Cart:" : "Cue List:";
+  const expBtn = document.getElementById("t-expand");
+  if (expBtn) expBtn.classList.toggle("hidden", isCart);
+  const menuItems = lists.map(l => ({...l, name: l.type === "Cart" ? (l.name || "Untitled") + " (Cart)" : (l.name || "Untitled")}));
+  const curItem = menuItems.find(l => l.id === listId);
+  listMenu.update(menuItems, listId, lists.length ? (curItem ? curItem.name : "Untitled") : "", lists.length > 1);
   readOnly = !!st.readOnly;
   document.getElementById("app").classList.toggle("readonly", readOnly);
 }
@@ -1687,9 +1752,19 @@ function render(st, at = performance.now()) {
   const sel = new Set(Date.now() - pendingAt < 600 ? [pendingSel] : qlabSel);
   // Rows are only built again when something other than the elapsed times changed, and never
   // under a finger: the browser would lose the tap.
-  const key = JSON.stringify([st.rows.map(c => ({...c, elapsed: 0, wait: c.wait && {...c.wait, elapsed: 0}, post: c.post && {...c.post, elapsed: 0}})), [...sel], st.playheadId, st.connected, [...folded]]);
+  const listEl = document.getElementById("list");
+  listEl.classList.toggle("is-cart", !!st.isCart);
+  if (st.isCart) {
+    listEl.style.setProperty("--cart-cols", String(st.cartCols || 4));
+    listEl.style.setProperty("--cart-rows", String(st.cartRows || 2));
+  }
+  const key = JSON.stringify([!!st.isCart, st.cartRows, st.cartCols, st.rows.map(c => ({...c, elapsed: 0, wait: c.wait && {...c.wait, elapsed: 0}, post: c.post && {...c.post, elapsed: 0}})), [...sel], st.playheadId, st.connected, [...folded]]);
   const held = press && Date.now() - press.at < 3000;
-  if (key !== rowsKey && !held && !editing) { rowsKey = key; buildRows(st, sel, groups, inside); }
+  if (key !== rowsKey && !held && !editing) {
+    rowsKey = key;
+    if (st.isCart) buildCart(st, sel);
+    else buildRows(st, sel, groups, inside);
+  }
   const now = new Map(st.rows.map(c => [c.id, c]));
   for (const l of liveRows) {
     const c = now.get(l.id), part = c && l.of ? c[l.of] : c, e = part && part.elapsed;
@@ -1705,6 +1780,75 @@ function render(st, at = performance.now()) {
   updateInspector(st.sel);
   wRecvAt = at;
   prefetchWaves();
+}
+
+function buildCart(st, sel) {
+  liveRows = [];
+  const frag = document.createDocumentFragment();
+  for (const c of st.rows) {
+    const tile = el("div", "cart-tile");
+    tile.dataset.id = c.id;
+    if (sel.has(c.id)) tile.classList.add("selected");
+    if (c.running) tile.classList.add("running");
+    if (c.paused) tile.classList.add("paused");
+    if (c.panicking) tile.classList.add("panicking");
+    if (!c.armed) tile.classList.add("disarmed");
+    const col = cueColor(c.color);
+    if (col) tile.style.background = "color-mix(in srgb, " + col + " 30%, var(--row-b))";
+    if (Array.isArray(c.cartPos) && c.cartPos.length === 2 && c.cartPos[0] > 0 && c.cartPos[1] > 0) {
+      tile.style.gridRow = String(c.cartPos[0]);
+      tile.style.gridColumn = String(c.cartPos[1]);
+    }
+    const bar = el("div", "ct-bar");
+    tile.appendChild(bar);
+    const top = el("div", "ct-top");
+    const meta = el("div", "ct-meta");
+    const status = el("div", "c-status");
+    if (c.panicking) {
+      status.innerHTML = SVG.panic; status.classList.add("st-panic");
+      status.firstChild.style.animationDelay = -(performance.now() % 1000) + "ms";
+    } else if (c.wait) { status.innerHTML = SVG.wait; status.classList.add("st-wait"); }
+    else if (c.running) { status.innerHTML = SVG.run; status.classList.add("st-run"); }
+    else if (c.paused) { status.innerHTML = SVG.pause; status.classList.add("st-pause"); }
+    else if (c.broken) { status.innerHTML = SVG.broken; status.classList.add("st-broken"); }
+    meta.appendChild(status);
+    const type = el("div", "c-type"); type.innerHTML = typeIcon(c.type); type.title = c.type;
+    meta.appendChild(type);
+    if (c.number) { const num = el("span", "ct-num"); num.textContent = c.number; meta.appendChild(num); }
+    top.appendChild(meta);
+    const goBtn = el("button", "ct-go");
+    goBtn.type = "button";
+    goBtn.title = "GO " + (c.name || c.number || "cue");
+    goBtn.innerHTML = SVG.run;
+    goBtn.addEventListener("click", ev => {
+      ev.stopPropagation();
+      post("/go/" + encodeURIComponent(c.id), "GO");
+    });
+    top.appendChild(goBtn);
+    tile.appendChild(top);
+    const name = el("div", "ct-name");
+    name.textContent = c.name || "Untitled";
+    tile.appendChild(name);
+    const foot = el("div", "ct-foot");
+    const tEl = el("span", "ct-time");
+    const dur = typeof c.duration === "number" ? c.duration : null;
+    tEl.textContent = dur !== null ? fmt(dur) : "";
+    foot.appendChild(tEl);
+    tile.appendChild(foot);
+    if (c.running || c.paused) {
+      const live = {id: c.id, of: null, bar, txt: tEl, dur: dur || 0, elapsed: c.elapsed || 0, moving: c.running && !c.paused};
+      liveRows.push(live);
+      showRowTime(live, live.elapsed);
+    }
+    tile.addEventListener("click", () => {
+      if (readOnly) { toast("Selection not sent: view only"); return; }
+      selectCue(c.id);
+      post("/go/" + encodeURIComponent(c.id), "GO");
+    });
+    frag.appendChild(tile);
+  }
+  document.getElementById("rows").replaceChildren(frag);
+  document.getElementById("total").textContent = st.rows.length + (st.rows.length === 1 ? " cue" : " cues");
 }
 
 function buildRows(st, sel, groups, inside) {
@@ -1820,7 +1964,7 @@ function showRowTime(live, e) {
   if (live.left) live.txt.textContent = "-" + fmt(Math.max(live.dur - e, 0));
   else if (live.label) live.txt.textContent = (narrow ? "" : live.label + "-wait  ") + "-" + fmt(Math.max(live.dur - e, 0));
   else if (live.txt) live.txt.textContent = (narrow ? "-" : fmt(e) + "  -") + fmt(Math.max(live.dur - e, 0));
-  live.bar.style.width = (e / live.dur * 100) + "%";
+  live.bar.style.width = (live.dur > 0 ? e / live.dur * 100 : 0) + "%";
 }
 // same interpolation as the waveform playhead: last reported time + time since it arrived
 function tickRows() {
@@ -2527,7 +2671,7 @@ poll();
 function selectCue(id) {
   if (readOnly) { toast("Selection not sent: view only"); return; }
   pendingSel = id; pendingAt = Date.now(); rowsKey = null;
-  for (const o of document.querySelectorAll("#rows .row")) {
+  for (const o of document.querySelectorAll("#rows .row, #rows .cart-tile")) {
     o.classList.toggle("selected", o.dataset.id === id);
     o.classList.remove("selected-inside");
   }
@@ -2885,7 +3029,7 @@ def make_handler(hub, waveforms, login, mgr=None):
                 self._send(401, b"log in first")
                 return
             action = path[:-len(name)] if name else path
-            if action not in ("/seek/", "/select/", "/cmd/", "/list/", "/edit/", "/level/", "/video/", "/script/", "/network/") or (
+            if action not in ("/seek/", "/select/", "/go/", "/cmd/", "/list/", "/edit/", "/level/", "/video/", "/script/", "/network/") or (
                     action == "/cmd/" and name not in COMMANDS and name != "cycle_continue"):
                 self._send(404, b"not found")
                 return
@@ -3041,8 +3185,14 @@ def make_handler(hub, waveforms, login, mgr=None):
                     seek(w.qlab, name, float(t))
                 elif action == "/select/":
                     w.qlab.send("/select_id/" + name)
+                elif action == "/go/":
+                    w.qlab.send(f"/cue_id/{name}/start")
                 elif action == "/list/":
-                    w.qlab.send("/currentCueListID/" + name)
+                    with w.poller.state_lock:
+                        target = next((l for l in w.poller.state.get("lists", []) if l["id"] == name), None)
+                    is_cart = bool(target and target.get("type") == "Cart")
+                    w.poller.set_viewed_list(name, is_cart)
+                    w.qlab.send_many([("/currentCueListID/" + name,), ("/currentCueListID", name)])
                 elif action == "/edit/":
                     edit_cue(w.qlab, w.poller, name, edit_field, edit_val)
                 elif action == "/level/":

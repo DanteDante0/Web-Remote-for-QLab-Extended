@@ -9,7 +9,7 @@ This fork of [Frittenberger/WebRemoteForQLab](https://github.com/Frittenberger/W
 adds many quality-of-life improvements and live editing features:
 - **Transport & hotkeys:** Audition-aware `GO`, `p` (pause), `v` (preview), `c` (cycle follow mode), and `f` (toggle flag)
 - **Inline cue & notes editing:** Double-click number, name, duration, pre/post-wait, or notes (automatically locked in QLab **Show Mode**)
-- **Cue list upgrades:** Full-row highlighting for all 20 QLab 5 colors, left-gutter flag icons, and an **Expand Cuelist** toggle with page autoscroll
+- **Cue list & Cue Cart support:** Full-row highlighting for all 20 QLab 5 colors, left-gutter flag icons, **Expand Cuelist** toggle with page autoscroll, and full **Cue Cart** grid view with tap-to-trigger tiles, live progress/timers, and seamless switching between cue lists and carts
 - **Inspector panels:** Vertical **Audio Levels** faders (matching QLab's dB limits) with Play Count, Infinite Loop, Rate, Preserve Pitch, and Fade **Stop Target When Done**; categorized **Video** controls (Opacity, Layer 0–1000, Translate, Scale with Lock Scale, Rotate X/Y/Z, 4-way Crop, and `↺` resets); plus **Script** and **Network** cue editors
 - **Server & launcher QoL:** Top-bar LAN URL with live-editable port, auto-port-shift on conflict, **Quit** button with confirmation, and `Start.command` / `Stop.command` scripts
 
@@ -61,11 +61,11 @@ what it is.
 
 ## Usage
 
-### Cue List & Navigation
+### Cue List, Cue Cart & Navigation
 - Tap a cue to select it. **GO** starts the selected cue (and automatically uses QLab's Audition GO when **Always Audition** is enabled).
 - **STOP** stops the selected cue. After GO, the playhead advances to the next cue, so tap the playing cue first if you want to stop it, then reselect the next cue before the next GO.
 - Tap the arrow next to a group's name to fold or unfold it (local to the browser; changes nothing in QLab).
-- If several workspaces or cue lists are open, choose one in the menus at the top. Choosing a cue list also switches it in QLab.
+- If several workspaces, cue lists, or cue carts are open, choose one in the menus at the top. Choosing a cue list switches it in QLab; **Cue Carts** (marked `(Cart)`) display as a grid matching QLab's row/column layout with cue colors, status icons, and live progress/time updates—tap any tile (or its play button) to select and trigger it immediately via `/cue_id/{id}/start`, even when another cue list is active in QLab.
 - Colored cues highlight the entire row (all 20 QLab 5 cue colors), and flagged cues show an amber flag icon in the left gutter.
 - Click **Expand Cuelist** (top right of the list) to toggle between a compact scrollable list and the full cue list (autoscrolling the page as the playhead moves).
 
