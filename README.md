@@ -14,7 +14,7 @@ adds many quality-of-life improvements and live editing features:
 - **Server & launcher QoL:** Top-bar dark/light toggle, page zoom (`A−` / `A+`), LAN URL with live-editable port, auto-port-shift on conflict, **Quit** button with confirmation, and `Start.command` / `Stop.command` scripts
 - **Up Next confidence monitor:** Toggleable single-line cue display with cue number prefix, QLab cue color matching (auto contrast), flex-fit sizing, and fullscreen toggle
 
-<img src="docs/screenshot-v2.jpg" alt="Cue list with full-row colors and flag icons, scrollable notes, waveform, vertical audio levels, video controls, Expand Cuelist, and network address/port with Quit" width="600">
+<img src="docs/screenshot-v3.png" alt="Web Remote for QLab Extended showing top-bar theme/zoom and LAN URL with Quit, reordered toolbar, transport, cue list with colors and flags, waveform with Seek, vertical audio levels, and Up Next confidence monitor with fullscreen toggle" width="600">
 
 ## Requirements
 
