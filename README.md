@@ -32,6 +32,12 @@ Double-click **`Start.command`** (checks for Python 3.9+ and starts with `--host
 python3 WebRemoteForQLab.py
 ```
 
+> **Note if you downloaded the ZIP from GitHub:** macOS adds a quarantine flag to browser downloads, and the ZIP may strip executable permissions. Run this once inside the extracted folder (or use `git clone`, which avoids both):
+>
+> ```bash
+> xattr -dr com.apple.quarantine . && chmod +x Start.command Stop.command
+> ```
+
 The page http://127.0.0.1:8888 then opens in your browser. Add `--no-browser` if
 you do not want that.
 
