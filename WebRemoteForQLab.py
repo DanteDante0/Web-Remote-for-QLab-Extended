@@ -963,18 +963,25 @@ PAGE = r"""<!DOCTYPE html>
          padding:calc(28px + env(safe-area-inset-top, 0px)) calc(16px + env(safe-area-inset-right, 0px))
                  calc(20px + env(safe-area-inset-bottom, 0px)) calc(16px + env(safe-area-inset-left, 0px)); }
 
-  /* transport: GO / Panic / previous / next */
-  .buttons { display:grid; grid-template-columns:200fr 150fr 150fr 110fr 110fr; gap:12px; height:90px; }
+  /* transport: GO / Preview / Pause-Resume / Panic / stacked Up-Down */
+  .buttons { display:grid; grid-template-columns:200fr 130fr 145fr 145fr 86px; gap:10px; height:90px; }
   .btn { border-radius:10px; display:flex; align-items:center; justify-content:center;
          font-size:30px; font-weight:600; letter-spacing:.5px; cursor:pointer; user-select:none;
          -webkit-user-select:none; touch-action:manipulation; transition:filter .06s, transform .06s; }
   .btn:active, .btn.down { filter:brightness(var(--press)); transform:scale(.98); }
-  #go    { background:var(--go); border:2px solid var(--green); color:#fff; }
-  #stop  { background:var(--stop); border:2px solid var(--yellow); color:var(--stop-text); font-size:24px; }
-  #panic { background:var(--panic); border:2px solid #d9342b; color:#fff; font-size:24px; }
-  #prev, #next { background:var(--arrow); border:2px solid var(--arrow-edge); color:#1b1b1b; font-size:26px; }
-  .small .buttons { gap:8px; }
-  .small #stop, .small #panic { font-size:17px; letter-spacing:0; }
+  #go      { background:var(--go); border:2px solid var(--green); color:#fff; }
+  #pause   { background:var(--stop); border:2px solid var(--yellow); color:var(--stop-text); font-size:22px; }
+  #pause.is-resume { background:var(--go); border-color:var(--green); color:#fff; }
+  #panic   { background:var(--panic); border:2px solid #d9342b; color:#fff; font-size:22px; }
+  #preview { background:linear-gradient(#1f3552,#16263d); border:2px solid #4a90e2; color:#fff; font-size:20px; }
+  html.light #preview { background:linear-gradient(#3b82f6,#2563eb); border-color:#1d4ed8; }
+  .nav-stack { display:grid; grid-template-rows:1fr 1fr; gap:8px; height:100%; }
+  #prev, #next { background:var(--arrow); border:2px solid var(--arrow-edge); color:#1b1b1b; font-size:20px; border-radius:8px; }
+  .small .buttons { grid-template-columns:145fr 105fr 115fr 110fr 54px; gap:6px; height:76px; }
+  .small #go { font-size:22px; }
+  .small #pause, .small #panic, .small #preview { font-size:14px; letter-spacing:0; }
+  .small .nav-stack { gap:5px; }
+  .small #prev, .small #next { font-size:16px; }
 
   /* info line: cue list - clock - total */
   .info { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:8px 12px;
@@ -1343,10 +1350,13 @@ PAGE = r"""<!DOCTYPE html>
   </div>
   <div class="buttons">
     <div class="btn" id="go">GO</div>
-    <div class="btn" id="stop">STOP</div>
+    <div class="btn" id="preview">PREVIEW</div>
+    <div class="btn" id="pause">PAUSE</div>
     <div class="btn" id="panic">PANIC</div>
-    <div class="btn" id="prev">&#9664;</div>
-    <div class="btn" id="next">&#9654;</div>
+    <div class="nav-stack">
+      <div class="btn" id="prev" title="Previous cue (Up Arrow)">&#9650;</div>
+      <div class="btn" id="next" title="Next cue (Down Arrow)">&#9660;</div>
+    </div>
   </div>
   <div id="toast" class="hidden"></div>
   <div class="info"><div id="list-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Cue List:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div><div id="clock"></div><div class="info-right"><div id="total"></div><button type="button" class="list-exp" id="t-expand" title="Expand full cue list">Expand Cuelist</button></div></div>
@@ -1799,6 +1809,7 @@ function render(st, at = performance.now()) {
   else updateWave(st.sel);
   updateInspector(st.sel);
   updateSelectedPanel(st);
+  updatePauseBtn(st);
   wRecvAt = at;
   prefetchWaves();
 }
@@ -2823,7 +2834,7 @@ function selectCue(id) {
   }
   post("/select/" + encodeURIComponent(id), "Selection");
   if (rowById.has(id)) updateWave(rowById.get(id));   // waveform at once
-  if (lastState) updateSelectedPanel(lastState);      // confidence monitor at once
+  if (lastState) { updateSelectedPanel(lastState); updatePauseBtn(lastState); }      // confidence monitor & pause label at once
 }
 // Selecting moves QLab's playhead, so a finger only counts when it taps: not when it scrolls, and
 // not when it stops a list that is still moving. The mouse acts at once.
@@ -2890,18 +2901,33 @@ document.getElementById("rows").addEventListener("dblclick", ev => {
   startEdit(cell, r.dataset.id, cell.dataset.field);
 });
 
+function updatePauseBtn(st) {
+  const b = document.getElementById("pause");
+  if (!b) return;
+  let cue = null;
+  if (st) {
+    if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) cue = rowById.get(pendingSel);
+    else if (st.sel && st.sel.id && rowById.has(st.sel.id)) cue = rowById.get(st.sel.id);
+    else if (Array.isArray(st.selectedIds) && st.selectedIds.length && rowById.has(st.selectedIds[0])) cue = rowById.get(st.selectedIds[0]);
+    else if (st.sel) cue = st.sel;
+  }
+  const paused = !!(cue && cue.paused);
+  b.textContent = paused ? "RESUME" : "PAUSE";
+  b.classList.toggle("is-resume", paused);
+  b.title = paused ? "Resume selected cue (P)" : "Pause selected cue (P)";
+}
 function fire(id) {
-  const label = {go: "GO", stop: "STOP", panic: "PANIC", prev: "Previous", next: "Next"}[id];
+  const label = {go: "GO", toggle_pause: "Pause/Resume", panic: "PANIC", preview: "Preview", prev: "Previous", next: "Next"}[id];
   post("/cmd/" + id + "?list=" + encodeURIComponent(listId || ""), label).then(ok => {
     if (id === "panic" && ok) { panicSentAt = performance.now(); showPanic(); setTimeout(showPanic, 750); }
   });
 }
-for (const id of ["go", "stop", "panic", "prev", "next"]) {
+for (const [id, cmd] of [["go", "go"], ["pause", "toggle_pause"], ["panic", "panic"], ["preview", "preview"], ["prev", "prev"], ["next", "next"]]) {
   const b = document.getElementById(id);
   b.addEventListener("pointerdown", ev => {
     ev.preventDefault();
     b.classList.add("down");
-    fire(id);
+    fire(cmd);
   });
   for (const t of ["pointerup", "pointerleave", "pointercancel"])
     b.addEventListener(t, () => b.classList.remove("down"));
@@ -2945,7 +2971,7 @@ document.addEventListener("keydown", ev => {
     moveSelection(ev.key === "ArrowUp" ? -1 : 1);
   } else if (ev.key === "v" || ev.key === "V") {
     ev.preventDefault();
-    if (!ev.repeat) fire("preview");
+    if (!ev.repeat) { flash("preview"); fire("preview"); }
   } else if (ev.key === "c" || ev.key === "C") {
     ev.preventDefault();
     if (!ev.repeat && canEditShow()) fire("cycle_continue");
@@ -2954,7 +2980,7 @@ document.addEventListener("keydown", ev => {
     if (!ev.repeat && canEditShow()) fire("toggle_flag");
   } else if (ev.key === "p" || ev.key === "P") {
     ev.preventDefault();
-    if (!ev.repeat) fire("toggle_pause");
+    if (!ev.repeat) { flash("pause"); fire("toggle_pause"); }
   }
 });
 </script>
