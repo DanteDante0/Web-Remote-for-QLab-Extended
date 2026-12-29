@@ -11,7 +11,8 @@ adds many quality-of-life improvements and live editing features:
 - **Inline cue & notes editing:** Double-click number, name, duration, pre/post-wait, or notes (automatically locked in QLab **Show Mode**)
 - **Cue list & Cue Cart support:** Full-row highlighting for all 20 QLab 5 colors, left-gutter flag icons, **Expand Cuelist** toggle with page autoscroll, and full **Cue Cart** grid view with tap-to-trigger tiles, live progress/timers, and seamless switching between cue lists and carts
 - **Inspector panels:** Vertical **Audio Levels** faders (matching QLab's dB limits) with Play Count, Infinite Loop, Rate, Preserve Pitch, and Fade **Stop Target When Done**; categorized **Video** controls (Opacity, Layer 0–1000, Translate, Scale with Lock Scale, Rotate X/Y/Z, 4-way Crop, and `↺` resets); plus **Script** and **Network** cue editors
-- **Server & launcher QoL:** Top-bar LAN URL with live-editable port, auto-port-shift on conflict, **Quit** button with confirmation, and `Start.command` / `Stop.command` scripts
+- **Server & launcher QoL:** Top-bar dark/light toggle, page zoom (`A−` / `A+`), LAN URL with live-editable port, auto-port-shift on conflict, **Quit** button with confirmation, and `Start.command` / `Stop.command` scripts
+- **Up Next confidence monitor:** Toggleable single-line cue display with cue number prefix, QLab cue color matching (auto contrast), flex-fit sizing, and fullscreen toggle
 
 <img src="docs/screenshot-v2.jpg" alt="Cue list with full-row colors and flag icons, scrollable notes, waveform, vertical audio levels, video controls, Expand Cuelist, and network address/port with Quit" width="600">
 
@@ -89,9 +90,10 @@ what it is.
 - **Script & Network:** Edit and compile Script cues (locally via AppleScript), and edit Network cue **Patch** and **Custom Message**.
 
 ### Toolbar, Seek & Server Controls
-- **Panel toggles:** Show or hide **Notes**, **Waveform**, **Levels**, **Video**, **Script**, and **Network** (or use **All** to toggle all panels at once). Notes start hidden by default; the other panels start shown by default.
-- **Display:** Switch between dark and light mode, or adjust page zoom (`A−` / `A+`). On wide screens or smaller zoom, pre-wait and post-wait get their own columns.
-- **Seek:** When switched on, tapping the waveform jumps the selected cue to that position, even while playing. Be careful with this during a show.
+- **Panel toggles (top toolbar, below the workspace/IP bar):** Ordered to match the page layout—**Transport**, **Cuelist**, **Notes**, **Waveform**, **Levels**, **Video**, **Script**, **Network**, and **Up Next**—or use **All** to toggle all 9 panels together (**Seek** is unaffected by **All**). **Notes** and **Up Next** start hidden by default; the other panels start shown by default.
+- **Up Next (confidence monitor):** Displays the currently selected cue ready to trigger with the cue number as a prefix, matching its QLab color with automatic light/dark text contrast. Text automatically scales to fit on a single line without wrapping, and the bottom-right button toggles fullscreen (with a fixed-overlay fallback for iOS Safari; press **Esc** to exit).
+- **Display (top bar):** Dark/light mode toggle and page zoom (`A−` / `A+`) sit to the left of the IP/port bar. On wide screens or smaller zoom, pre-wait and post-wait get their own columns.
+- **Seek:** Toggles on/off immediately (always starts off on page load). When on, tapping the waveform jumps the selected cue to that position, even while playing. Be careful with this during a show.
 - **Network address, live port & Quit:** The top bar next to Workspace shows the URL for other devices/browsers; click the port number to change it live, or click **Quit** (with confirmation) to stop the server.
 
 If the connection is lost, the cue list turns grey. Cues may still be running in

@@ -1001,10 +1001,14 @@ PAGE = r"""<!DOCTYPE html>
   .menu div.current.active::after { color:#fff; }
   .menu-title { flex:none; color:var(--header); }
   .menu-box.empty .menu-label { visibility:hidden; }      /* nothing known yet: keep the space */
-  .top-bar { position:relative; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .top-bar { position:relative; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  .top-controls { display:flex; align-items:center; gap:5px; flex:none; }
+  .top-controls .tbtn { height:30px; min-width:34px; padding:0 9px; font-size:13px; border-radius:6px; }
+  .top-controls #t-theme svg.icon { width:18px; height:18px; stroke-width:1.6; margin:0; }
+  .top-controls #t-scale { min-width:40px; font-size:12px; text-align:center; color:var(--header); font-variant-numeric:tabular-nums; }
   #ws-menu { flex:1; min-width:180px; font-size:20px; font-weight:600; }      /* the page's heading */
-  .net-bar { display:flex; align-items:center; gap:0; font-size:13px; color:var(--header); background:var(--raised);
-             border:1px solid var(--line); border-radius:6px; padding:5px 10px; white-space:nowrap;
+  .net-bar { display:flex; align-items:center; gap:0; height:30px; font-size:13px; color:var(--header); background:var(--raised);
+             border:1px solid var(--line); border-radius:6px; padding:0 10px; white-space:nowrap;
              font-variant-numeric:tabular-nums; }
   .net-host { user-select:text; -webkit-user-select:text; }
   .net-port { color:var(--text); font-weight:600; cursor:pointer; border-bottom:1px dashed var(--edge); padding:0 2px; }
@@ -1266,13 +1270,24 @@ PAGE = r"""<!DOCTYPE html>
   .hidden { display:none !important; }
 
   /* bottom bar: show/hide panels, page size */
-  /* question before Seek is switched on: lies over the waveform, nothing moves and nothing is blocked */
-  #seek-ask { position:absolute; left:0; right:0; bottom:calc(100% + 12px); z-index:6; padding:14px 16px;
-              border:2px solid var(--seek); border-radius:8px; background:var(--raised); color:var(--text);
-              font-size:15px; line-height:21px; box-shadow:0 6px 20px rgba(0,0,0,.45); }
-  #seek-ask .buttons-row { display:flex; justify-content:flex-end; gap:10px; margin-top:12px; }
-  #seek-yes { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
-  .toolbar { position:relative; margin-top:12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  #selected-panel { position:relative; margin-top:12px; min-height:110px; height:24vh; max-height:420px;
+                    display:flex; align-items:center; justify-content:center; padding:12px 18px;
+                    background:var(--panel); border:2px solid var(--edge); border-radius:10px;
+                    overflow:hidden; user-select:none; -webkit-user-select:none; }
+  #selected-panel.is-fs { position:fixed; inset:0; z-index:100; width:100vw; height:100vh; max-height:none;
+                          margin:0; border:none; border-radius:0; padding:24px 36px; }
+  #selected-panel:fullscreen { width:100vw; height:100vh; max-height:none; margin:0; border:none; border-radius:0; padding:24px 36px; }
+  #selected-text { display:inline-block; white-space:nowrap; line-height:1; font-weight:700; letter-spacing:-0.01em;
+                   color:var(--text); text-align:center; font-variant-numeric:tabular-nums; max-width:100%; }
+  #selected-text .sel-num { margin-right:0.35em; opacity:0.9; }
+  #selected-fs { position:absolute; right:10px; bottom:10px; z-index:2; height:32px; width:36px; min-width:36px;
+                 padding:0; border-radius:6px; border:1px solid rgba(255,255,255,.32);
+                 background:rgba(0,0,0,.38); color:#fff; display:flex; align-items:center; justify-content:center;
+                 cursor:pointer; touch-action:manipulation; }
+  #selected-fs:hover { background:rgba(0,0,0,.58); }
+  #selected-fs:active { filter:brightness(1.2); }
+  #selected-fs svg.icon { width:18px; height:18px; stroke-width:2; }
+  .toolbar { position:relative; margin:0 0 10px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
   .toolbar .spacer { flex:1; }
   .tbtn { height:40px; min-width:52px; padding:0 14px; border-radius:8px; border:1px solid var(--line);
           background:var(--raised); color:var(--header); font-size:15px; display:flex; align-items:center;
@@ -1280,9 +1295,6 @@ PAGE = r"""<!DOCTYPE html>
           touch-action:manipulation; }
   .tbtn.on { background:var(--on); color:var(--on-text); border-color:var(--on-edge); }
   .tbtn:active { filter:brightness(var(--press)); }
-  #t-theme svg.icon { width:26px; height:26px; stroke-width:1.4; margin:-4px 0; }
-  #t-scale { min-width:52px; text-align:center; color:var(--header); font-size:14px;
-             font-variant-numeric:tabular-nums; }
   .tbtn.seek.on { background:var(--seek-bg); color:var(--on-text); border-color:var(--seek); }
   .wave.seek-on { border-color:var(--seek); box-shadow:0 0 0 1px var(--seek); }
   .wave.seek-on #wave-canvas { cursor:crosshair; }
@@ -1305,10 +1317,30 @@ PAGE = r"""<!DOCTYPE html>
 <body><div id="app">
 <div class="top-bar">
   <div id="ws-menu" class="menu-box"><div class="menu-label"><span class="menu-title">Workspace:</span><span class="menu-name"></span><svg class="icon menu-arrow" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></div><div class="menu hidden"></div></div>
+  <div class="top-controls">
+    <div class="tbtn" id="t-theme"></div>
+    <div class="tbtn" id="t-smaller" title="Smaller text">A&minus;</div>
+    <div id="t-scale">100%</div>
+    <div class="tbtn" id="t-bigger" title="Larger text">A+</div>
+  </div>
   <div id="net-bar" class="net-bar hidden"><span id="net-host" class="net-host"></span>:<span id="net-port" class="net-port" title="Click to edit port"></span><span id="net-note" class="net-note hidden"></span><button type="button" class="net-quit" id="net-quit" title="Quit Web Remote">Quit</button></div>
   <div id="quit-ask" class="hidden"><b>Quit Web Remote?</b><br>This will stop the server and disconnect all browsers.
     <div class="buttons-row"><div class="tbtn" id="quit-no">Cancel</div><div class="tbtn" id="quit-yes">Quit</div></div></div>
 </div>
+  <div class="toolbar">
+    <div class="tbtn" id="t-all">All</div>
+    <div class="tbtn" id="t-transport">Transport</div>
+    <div class="tbtn" id="t-cuelist">Cuelist</div>
+    <div class="tbtn" id="t-notes">Notes</div>
+    <div class="tbtn" id="t-wave">Waveform</div>
+    <div class="tbtn" id="t-levels">Levels</div>
+    <div class="tbtn" id="t-video">Video</div>
+    <div class="tbtn" id="t-script">Script</div>
+    <div class="tbtn" id="t-network">Network</div>
+    <div class="tbtn" id="t-selected">Up Next</div>
+    <div class="spacer"></div>
+    <div class="tbtn seek" id="t-seek">Seek</div>
+  </div>
   <div class="buttons">
     <div class="btn" id="go">GO</div>
     <div class="btn" id="stop">STOP</div>
@@ -1353,23 +1385,11 @@ PAGE = r"""<!DOCTYPE html>
       <div class="vid-row"><div class="vid-head"><span>Custom Message</span></div><input type="text" class="net-inp" id="net-msg" spellcheck="false" autocapitalize="off" autocorrect="off"></div>
     </div>
   </div>
-  <div class="toolbar">
-    <div id="seek-ask" class="hidden"><b>Enable Seek?</b><br>Tapping the waveform will then immediately jump the
-      selected cue to that position, even while it is playing.
-      <div class="buttons-row"><div class="tbtn" id="seek-no">Cancel</div><div class="tbtn" id="seek-yes">Enable Seek</div></div></div>
-    <div class="tbtn" id="t-all">All</div>
-    <div class="tbtn" id="t-notes">Notes</div>
-    <div class="tbtn" id="t-wave">Waveform</div>
-    <div class="tbtn" id="t-levels">Levels</div>
-    <div class="tbtn" id="t-video">Video</div>
-    <div class="tbtn" id="t-script">Script</div>
-    <div class="tbtn" id="t-network">Network</div>
-    <div class="tbtn seek" id="t-seek">Seek</div>
-    <div class="spacer"></div>
-    <div class="tbtn" id="t-theme"></div>
-    <div class="tbtn" id="t-smaller">A&minus;</div>
-    <div id="t-scale">100%</div>
-    <div class="tbtn" id="t-bigger">A+</div>
+  <div id="selected-panel" class="hidden" aria-live="polite">
+    <div id="selected-text">&mdash;</div>
+    <button type="button" id="selected-fs" title="Toggle fullscreen" aria-label="Toggle fullscreen">
+      <svg class="icon" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+    </button>
   </div>
 </div>
 <div id="login" class="hidden"><form id="login-form">
@@ -1584,7 +1604,7 @@ const wsMenu = makeMenu("ws-menu", id => {
   if (id === ws) return;
   setWorkspace(id);
   // nothing of the old workspace stays on screen, and Seek starts switched off again
-  pendingAt = 0; press = null; focusId = null; rowsKey = null; seekOn = false; applySeek(); askSeek(false);
+  pendingAt = 0; press = null; focusId = null; rowsKey = null; seekOn = false; applySeek();
   document.getElementById("list").scrollTop = 0;
   const list = lastState.workspaces;
   render({connected: false, loading: true, error: "Loading workspace ...", rows: [], workspaces: list, workspaceId: id,
@@ -1778,6 +1798,7 @@ function render(st, at = performance.now()) {
   if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) updateWave(rowById.get(pendingSel));
   else updateWave(st.sel);
   updateInspector(st.sel);
+  updateSelectedPanel(st);
   wRecvAt = at;
   prefetchWaves();
 }
@@ -2523,14 +2544,9 @@ function applySeek() {
   document.getElementById("t-seek").classList.toggle("on", seekOn);
   document.getElementById("wave-panel").classList.toggle("seek-on", seekOn);
 }
-// Not confirm(): that would freeze the whole page, times included, while the show goes on.
-function askSeek(on) { document.getElementById("seek-ask").classList.toggle("hidden", !on); }
-function seekAsked() { return !document.getElementById("seek-ask").classList.contains("hidden"); }
 document.getElementById("t-seek").addEventListener("click", () => {
-  if (seekOn) { seekOn = false; applySeek(); } else askSeek(!seekAsked());
+  seekOn = !seekOn; applySeek();
 });
-document.getElementById("seek-no").addEventListener("click", () => askSeek(false));
-document.getElementById("seek-yes").addEventListener("click", () => { askSeek(false); seekOn = true; applySeek(); });
 document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
   if (!seekOn || !wSel || !wData || lost !== null) return;
   ev.preventDefault();
@@ -2546,9 +2562,89 @@ document.getElementById("wave-canvas").addEventListener("pointerdown", ev => {
 // sun and moon, divided by a diagonal line
 document.getElementById("t-theme").innerHTML = '<svg class="icon" viewBox="0 0 24 24"><path d="M21 3L3 21"/><circle cx="6.5" cy="6.5" r="2.2"/><path d="M6.5 1.5v1.3M6.5 10.2v1.3M1.5 6.5h1.3M10.2 6.5h1.3M3 3l.9.9M9.1 9.1l.9.9M3 10l.9-.9M9.1 3.9L10 3"/><path d="M22 17.9A4.5 4.5 0 1 1 17.1 13a3.5 3.5 0 0 0 4.9 4.9z"/></svg>';
 let waveColors = {};                  // the canvas cannot use CSS variables itself
-const PANEL_KEYS = ["notes", "wave", "levels", "video", "script", "network"];
-const view = Object.assign({notes: false, wave: true, levels: true, video: true, script: true, network: true, expandList: false, scale: 1, theme: null},
+const PANEL_KEYS = ["notes", "wave", "levels", "video", "script", "network", "cuelist", "transport", "selected"];
+const view = Object.assign({notes: false, wave: true, levels: true, video: true, script: true, network: true, cuelist: true, transport: true, selected: false, expandList: false, scale: 1, theme: null},
                            JSON.parse(localStorage.getItem("qlabRemoteView") || "{}"));
+const FS_ENTER_SVG = '<svg class="icon" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+const FS_EXIT_SVG  = '<svg class="icon" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>';
+function isSelectedPanelFs() {
+  const p = document.getElementById("selected-panel");
+  return document.fullscreenElement === p || p.classList.contains("is-fs");
+}
+function syncSelectedFsBtn() {
+  const btn = document.getElementById("selected-fs");
+  const fs = isSelectedPanelFs();
+  btn.innerHTML = fs ? FS_EXIT_SVG : FS_ENTER_SVG;
+  btn.title = fs ? "Exit fullscreen" : "Enter fullscreen";
+  btn.setAttribute("aria-label", btn.title);
+}
+function fitSelectedText() {
+  const panel = document.getElementById("selected-panel");
+  const txt = document.getElementById("selected-text");
+  if (!panel || !txt || panel.classList.contains("hidden")) return;
+  const cs = getComputedStyle(panel);
+  const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + 28;
+  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + 12;
+  const availW = Math.max(40, panel.clientWidth - padX);
+  const availH = Math.max(24, panel.clientHeight - padY);
+  let lo = 12, hi = Math.min(340, Math.floor(availH));
+  if (hi < lo) hi = lo;
+  txt.style.fontSize = hi + "px";
+  if (txt.scrollWidth > availW || txt.offsetHeight > availH) {
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      txt.style.fontSize = mid + "px";
+      if (txt.scrollWidth <= availW && txt.offsetHeight <= availH) lo = mid;
+      else hi = mid - 1;
+    }
+    txt.style.fontSize = lo + "px";
+  }
+}
+function contrastOnHex(hex) {
+  const m = String(hex || "").match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return "#fff";
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? "#111" : "#fff";
+}
+function updateSelectedPanel(st) {
+  const panel = document.getElementById("selected-panel");
+  const txt = document.getElementById("selected-text");
+  if (!panel || !txt) return;
+  let cue = null;
+  if (st) {
+    if (Date.now() - pendingAt < 600 && rowById.has(pendingSel)) cue = rowById.get(pendingSel);
+    else if (st.sel && (st.sel.name || st.sel.number)) cue = st.sel;
+    else if (Array.isArray(st.selectedIds) && st.selectedIds.length && rowById.has(st.selectedIds[0])) cue = rowById.get(st.selectedIds[0]);
+    else if (st.playheadId && rowById.has(st.playheadId)) cue = rowById.get(st.playheadId);
+  }
+  const full = cue && cue.id && rowById.has(cue.id) ? rowById.get(cue.id) : cue;
+  const num = String((full && full.number) || (cue && cue.number) || "").trim();
+  const name = String((full && full.name) || (cue && cue.name) || "").trim();
+  const col = cueColor((full && full.color) || (cue && cue.color) || "");
+  if (num || name) {
+    const frag = document.createDocumentFragment();
+    if (num) {
+      const sp = el("span", "sel-num");
+      sp.textContent = num;
+      frag.appendChild(sp);
+    }
+    frag.appendChild(document.createTextNode(name || "\u2014"));
+    txt.replaceChildren(frag);
+  } else {
+    txt.textContent = "No cue selected";
+  }
+  if (col) {
+    panel.style.background = col;
+    panel.style.borderColor = "rgba(255,255,255,0.28)";
+    txt.style.color = contrastOnHex(col);
+  } else {
+    panel.style.background = "";
+    panel.style.borderColor = "";
+    txt.style.color = "";
+  }
+  if (view.selected) requestAnimationFrame(fitSelectedText);
+}
 const MAX_WIDTH = 1000, WIDE = 900;
 const systemLight = matchMedia("(prefers-color-scheme: light)");
 // theme: "light"/"dark" once chosen here, null = same as the system (also when that changes)
@@ -2561,6 +2657,16 @@ function applyView() {
   app.style.maxWidth = (MAX_WIDTH / view.scale) + "px";      // keep filling the screen width
   document.getElementById("notes-panel").classList.toggle("hidden", !view.notes);
   document.getElementById("wave-panel").classList.toggle("hidden", !view.wave);
+  document.querySelector(".buttons").classList.toggle("hidden", !view.transport);
+  document.getElementById("list-box").classList.toggle("hidden", !view.cuelist);
+  document.querySelector(".info").classList.toggle("hidden", !view.cuelist);
+  const selPanel = document.getElementById("selected-panel");
+  selPanel.classList.toggle("hidden", !view.selected);
+  if (!view.selected && isSelectedPanelFs()) {
+    selPanel.classList.remove("is-fs");
+    if (document.fullscreenElement === selPanel && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+    syncSelectedFsBtn();
+  }
   document.getElementById("list").classList.toggle("expanded", !!view.expandList);
   const expBtn = document.getElementById("t-expand");
   expBtn.classList.toggle("on", !!view.expandList);
@@ -2572,7 +2678,11 @@ function applyView() {
   document.getElementById("t-video").classList.toggle("on", view.video);
   document.getElementById("t-script").classList.toggle("on", view.script);
   document.getElementById("t-network").classList.toggle("on", view.network);
-  if (lastState) updateInspector(lastState.sel);
+  document.getElementById("t-cuelist").classList.toggle("on", view.cuelist);
+  document.getElementById("t-transport").classList.toggle("on", view.transport);
+  document.getElementById("t-selected").classList.toggle("on", view.selected);
+  if (lastState) { updateInspector(lastState.sel); updateSelectedPanel(lastState); }
+  else if (view.selected) requestAnimationFrame(fitSelectedText);
   document.getElementById("t-scale").textContent = Math.round(view.scale * 100) + "%";
   document.documentElement.classList.toggle("light", isLight());
   document.getElementById("t-theme").title = "Switch to " + (isLight() ? "dark" : "light") + " mode";
@@ -2588,8 +2698,20 @@ function applyWidth() {
   document.getElementById("list").classList.toggle("wide", wide);
   document.getElementById("list").classList.toggle("narrow", narrow);
   document.getElementById("app").classList.toggle("small", narrow);
+  if (view.selected) requestAnimationFrame(fitSelectedText);
 }
 window.addEventListener("resize", applyWidth);
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(() => { if (view.selected) fitSelectedText(); }).observe(document.getElementById("selected-panel"));
+}
+document.addEventListener("fullscreenchange", () => { syncSelectedFsBtn(); requestAnimationFrame(fitSelectedText); });
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Escape" && document.getElementById("selected-panel").classList.contains("is-fs")) {
+    document.getElementById("selected-panel").classList.remove("is-fs");
+    syncSelectedFsBtn();
+    requestAnimationFrame(fitSelectedText);
+  }
+});
 function onTap(id, fn) { document.getElementById(id).addEventListener("click", fn); }
 onTap("t-expand", () => { view.expandList = !view.expandList; applyView(); });
 onTap("t-all", () => { const next = !PANEL_KEYS.every(k => view[k]); for (const k of PANEL_KEYS) view[k] = next; applyView(); });
@@ -2599,6 +2721,30 @@ onTap("t-levels", () => { view.levels = !view.levels; applyView(); });
 onTap("t-video", () => { view.video = !view.video; applyView(); });
 onTap("t-script", () => { view.script = !view.script; applyView(); });
 onTap("t-network", () => { view.network = !view.network; applyView(); });
+onTap("t-cuelist", () => { view.cuelist = !view.cuelist; applyView(); });
+onTap("t-transport", () => { view.transport = !view.transport; applyView(); });
+onTap("t-selected", () => { view.selected = !view.selected; applyView(); });
+onTap("selected-fs", async () => {
+  const panel = document.getElementById("selected-panel");
+  if (isSelectedPanelFs()) {
+    panel.classList.remove("is-fs");
+    if (document.fullscreenElement === panel && document.exitFullscreen) {
+      try { await document.exitFullscreen(); } catch {}
+    }
+  } else {
+    if (panel.requestFullscreen) {
+      try {
+        await panel.requestFullscreen();
+      } catch {
+        panel.classList.add("is-fs");
+      }
+    } else {
+      panel.classList.add("is-fs");
+    }
+  }
+  syncSelectedFsBtn();
+  requestAnimationFrame(fitSelectedText);
+});
 document.getElementById("notes").addEventListener("dblclick", () => {
   if (editingNotes || lost !== null || !canEditShow()) return;
   const cid = (lastState && lastState.sel && lastState.sel.id) || qlabSel[0];
@@ -2677,6 +2823,7 @@ function selectCue(id) {
   }
   post("/select/" + encodeURIComponent(id), "Selection");
   if (rowById.has(id)) updateWave(rowById.get(id));   // waveform at once
+  if (lastState) updateSelectedPanel(lastState);      // confidence monitor at once
 }
 // Selecting moves QLab's playhead, so a finger only counts when it taps: not when it scrolls, and
 // not when it stops a list that is still moving. The mouse acts at once.
@@ -2785,8 +2932,6 @@ document.addEventListener("keydown", ev => {
   const open = menus.find(m => m.isOpen());
   if (open) {                          // keys only close the menu: Esc must not be a PANIC here
     ev.preventDefault(); open.show(false);
-  } else if (seekAsked() && ev.key === "Escape") {     // closes the question, no PANIC; GO keeps working
-    ev.preventDefault(); if (!ev.repeat) askSeek(false);
   } else if (quitAsked() && ev.key === "Escape") {
     ev.preventDefault(); if (!ev.repeat) askQuit(false);
   } else if (ev.code === "Space" || ev.key === " ") {
